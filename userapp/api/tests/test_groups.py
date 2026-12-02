@@ -1,6 +1,5 @@
 import random
 
-from userapp.api.tests.conftest import audit_rows
 from userapp.core.models.enum import EntityManagerEnum
 
 group_data_f = lambda: {
@@ -317,7 +316,7 @@ class TestUnixGidAllocation:
             next_gid = existing_admin_client.post(f"/groups/{second['id']}/unix_gid").json()['unix_gid']
             assert next_gid > gid
 
-            entry = audit_rows("group_id = :g AND action = 'metadata_changed'", g=first['id'])[-1]
+            entry = existing_admin_client.get("/audit_log", params={"group_id": f"eq.{first['id']}", "action": "eq.metadata_changed"}).json()[0]
             assert entry['details']['changes'] == {"unix_gid": {"old": None, "new": gid}}
         finally:
             existing_admin_client.delete(f"/groups/{first['id']}")
