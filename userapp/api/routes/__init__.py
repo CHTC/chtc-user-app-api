@@ -23,5 +23,5 @@ all_routers = [
     users_router,
     tokens_router,
     fields_of_science_router,
-    college_and_departments_router
+    college_and_departments_router,
 ]
