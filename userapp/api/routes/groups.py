@@ -8,8 +8,10 @@ from userapp.core.models.views import GroupMembersView
 from userapp.core.schemas.general import GroupMembersView as GroupMembersViewSchema
 from userapp.core.schemas.groups import GroupGet, GroupPost, GroupPatch, GroupMemberGet, GroupMemberPost, \
     GroupMemberOfGet
+from userapp.core.schemas.group_access import GroupAccessGet
 from userapp.core.schemas.users import UserGet
 from userapp.core.services import audit, membership
+from userapp.core.services.access import group_access
 from userapp.db import session_generator
 from userapp.query_parser import get_filter_query_params
 from userapp.api.routes._util import json_value as _json_value
@@ -222,6 +224,16 @@ async def remove_group_user_member(group_id: int, user_id: int, session=Depends(
 @router.delete("/{group_id}/members/groups/{member_id}", status_code=204, dependencies=[Depends(check_can_administer_group)])
 async def remove_group_group_member(group_id: int, member_id: int, session=Depends(session_generator), user_token=Depends(get_user_from_cookie)) -> None:
     await membership.remove_member(session, group_id=group_id, actor_id=_actor_id(user_token), member_group_id=member_id)
+
+
+@router.get("/{group_id}/access", dependencies=[Depends(check_can_view_group)])
+async def get_group_access(group_id: int, session=Depends(session_generator)) -> GroupAccessGet:
+    """Every access object the group is associated with: the projects and submit nodes that reference
+    it, and those that reference a group it is a member of (with the paths that make them apply).
+    A deleted group is still readable here, its access is simply empty."""
+
+    await get_one_endpoint(session, GroupTable, group_id)
+    return await group_access(session, group_id)
 
 
 @router.get("/{group_id}/member_of", dependencies=[Depends(check_can_view_group)])
