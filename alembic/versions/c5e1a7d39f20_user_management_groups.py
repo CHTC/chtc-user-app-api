@@ -438,12 +438,15 @@ def upgrade() -> None:
         WHERE g.id = x.group_id
     """))
 
-    def create_group(display_name: str, owner_group_id, project_id: int, role: str) -> int:
+    def create_group(display_name: str, owner_group_id, project_id: int, role: str, description: str) -> int:
         # Not unix groups: no unix_name, no unix_gid
         group_id = bind.execute(
             # has_groupdir is still NOT NULL here and is dropped below
-            sa.text("INSERT INTO groups (display_name, owner_group_id, has_groupdir) VALUES (:display_name, :owner, false) RETURNING id"),
-            {"display_name": display_name, "owner": owner_group_id},
+            sa.text("""
+                INSERT INTO groups (display_name, owner_group_id, description, has_groupdir)
+                VALUES (:display_name, :owner, :description, false) RETURNING id
+            """),
+            {"display_name": display_name, "owner": owner_group_id, "description": description},
         ).scalar_one()
         # One group_created audit row per generated group, written by the system (actor NULL)
         details = {
@@ -471,9 +474,16 @@ def upgrade() -> None:
     for project_id, project_name, pi_user_id in projects:
         # pi_group has no owner, managers is owned by pi, project is owned by managers; the pi
         # group is a member of both managers and project (the design's Project section).
-        pi_id = create_group(f"{project_name} PIs", None, project_id, "pi")
-        managers_id = create_group(f"{project_name} Managers", pi_id, project_id, "managers")
-        project_group_id = create_group(f"{project_name} Members", managers_id, project_id, "project")
+        # The description names the project so anyone landing on the group sees what it is for
+        pi_id = create_group(
+            f"{project_name} PIs", None, project_id, "pi", f"PIs of project {project_name}",
+        )
+        managers_id = create_group(
+            f"{project_name} Managers", pi_id, project_id, "managers", f"Managers of project {project_name}",
+        )
+        project_group_id = create_group(
+            f"{project_name} Members", managers_id, project_id, "project", f"Members of project {project_name}",
+        )
         add_group_member(managers_id, pi_id)
         add_group_member(project_group_id, pi_id)
 

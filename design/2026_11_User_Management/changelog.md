@@ -66,6 +66,7 @@
 - PIs and group owners list every user and group to pick members from; of any other user, non-staff see only `id`, `name`, `netid` and `email1`, in every response and filter ([details](#pis-and-group-owners-can-look-up-every-user-and-group)) [api, ui, groups, users, security, deviation, hil]
 - A non-staff group administrator's group page has no Details tab; links into a group send them to Members ([details](#no-details-tab-for-non-staff-group-administrators)) [ui, groups, permissions, clarification, hil]
 - Linked name cells put the link icon before the name in one column; a user's projects table links only the projects they are a PI of, and their groups table links the groups they own, with a sortable Owner check from the new `user_groups_view.is_owner` ([details](#link-icons-lead-the-name-and-follow-the-view-rule)) [ui, schema, users, projects, clarification, hil]
+- The migration gives the pi, managers and project groups it generates a description naming their project ([details](#generated-project-groups-get-a-description-naming-the-project)) [migration, groups, projects, clarification, hil]
 
 # Detailed
 
@@ -1013,3 +1014,17 @@ The `DISTINCT (group_id, user_id)` projection is the flat effective set. A GIN i
 **Impact:** Managers (members of the managers group) can open a project page by the API's rule but get no link from their own projects table, since that view does not say who is a manager; they reach it from the Groups page.
 
 **Tags:** [ui, schema, users, projects, clarification, hil]
+
+## Generated project groups get a description naming the project
+
+**Design says:** The "Project" section has the migration create a pi, managers and project group per project; it says nothing about their descriptions.
+
+**What was done:** The migration (`c5e1a7d39f20`) sets `groups.description` on the three groups it creates for each project: "PIs of project <name>", "Managers of project <name>" and "Members of project <name>", using the project's name as stored.
+
+**Decided by:** HIL (user), 2026-11-06: "can you update the migration to comment for each group that is a proejct group you create: \"Members of project <x>\", and for the pi group: \"PIs of project <x>\", and finally \"Managers of project <x>\". Just to add a clear link for people first coming in."
+
+**Why:** People who first come to a group see which project it belongs to. The display names carry the project name as well (see [Generated groups are labelled, not named](#generated-groups-are-labelled-not-named)); the description says it in a sentence.
+
+**Impact:** Migration only. Project groups created later through the API get no description unless the caller passes one.
+
+**Tags:** [migration, groups, projects, clarification, hil]
