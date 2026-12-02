@@ -164,13 +164,16 @@ class QueryParser:
 
     VALID_OPERATORS = VALID_OPERATORS
 
-    def __init__(self, columns: list[Column], query_params: list[dict] | None):
+    def __init__(self, columns: list[Column], query_params: list[dict] | None, aliases: dict[str, str] | None = None):
 
         # If no query params, then set to empty list
         if query_params is None:
             query_params = []
 
         self.columns = {c.name: c for c in columns}
+        # Other names a filter may use for a column (a renamed column's old name); only for lookups,
+        # so the column is not selected twice
+        self.filter_columns = {**self.columns, **{alias: self.columns[target] for alias, target in (aliases or {}).items()}}
         self.query_params = query_params
 
     def where_expressions(self):
@@ -222,7 +225,7 @@ class QueryParser:
                 column_name = clause_split[0]
                 operators, value = self._decompose_encoded_expression(".".join(clause_split[1:]))
 
-                col = self.columns.get(column_name, column_name)
+                col = self.filter_columns.get(column_name, column_name)
 
                 if col == column_name:
                     raise ParserException(f"Column ({column_name}) not found in table for or operator")
@@ -323,7 +326,7 @@ class QueryParser:
             operators, value = self._decompose_encoded_expression(encoded_expression)
             value = urllib.parse.unquote(value)
 
-            col = self.columns.get(column_name, column_name)
+            col = self.filter_columns.get(column_name, column_name)
 
             if col == column_name:
                 log.warning(f"Column ({column_name}) not found in table, potential error")
