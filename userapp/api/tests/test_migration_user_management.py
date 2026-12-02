@@ -76,7 +76,10 @@ class TestTables:
         labels = _column_set(
             "SELECT e.enumlabel FROM pg_enum e JOIN pg_type t ON t.oid = e.enumtypid WHERE t.typname = 'audit_action_enum'"
         )
-        assert labels == {'member_added', 'member_removed', 'group_created', 'group_deleted', 'owner_group_changed', 'metadata_changed'}
+        assert labels == {
+            'member_added', 'member_removed', 'group_created', 'group_deleted', 'owner_group_changed', 'metadata_changed',
+            'row_created', 'row_deleted', 'login', 'logout', 'impersonation_started', 'impersonation_stopped',
+        }
 
     def test_groups_columns(self):
         columns = _columns('groups')
@@ -137,13 +140,19 @@ class TestTables:
 
     def test_audit_log_shape(self):
         columns = _columns('audit_log')
-        assert set(columns) == {'id', 'occurred_at', 'actor_id', 'action', 'group_id', 'member_user_id', 'member_group_id', 'caused_by', 'details'}
+        assert set(columns) == {
+            'id', 'occurred_at', 'actor_id', 'action', 'group_id', 'member_user_id', 'member_group_id', 'caused_by',
+            'details', 'entity', 'entity_id',
+        }
         assert columns['id']['data_type'] == 'bigint'
         assert columns['caused_by']['data_type'] == 'bigint'
         assert columns['details']['udt_name'] == 'jsonb'
         assert columns['action']['udt_name'] == 'audit_action_enum' and columns['action']['is_nullable'] == 'NO'
         assert columns['occurred_at']['is_nullable'] == 'NO' and 'now()' in columns['occurred_at']['column_default']
-        assert {'ix_audit_log_group_id', 'ix_audit_log_actor_id', 'ix_audit_log_member_user_id', 'ix_audit_log_occurred_at'} <= _indexes('audit_log')
+        assert {
+            'ix_audit_log_group_id', 'ix_audit_log_actor_id', 'ix_audit_log_member_user_id', 'ix_audit_log_occurred_at',
+            'ix_audit_log_entity',
+        } <= _indexes('audit_log')
 
         fks = _constraints('audit_log', 'f')
         [actor] = [d for d in fks.values() if d.startswith('FOREIGN KEY (actor_id)')]

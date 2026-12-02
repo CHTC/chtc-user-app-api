@@ -92,7 +92,7 @@ async def on_user_form_accept(session: AsyncSession, form_id: int, form: UserFor
         if project is None or project.project_group_id is None:
             raise HTTPException(status_code=400, detail=f"Project {form.project_id} not found or has no project group")
         await membership.add_member(session, group_id=project.project_group_id, actor_id=actor_id, user_id=user.id)
-        await set_primary_project(session, user, project.id, actor_id)
+        await set_primary_project(session, user, project.id)
         # Grant access to the approved submit nodes via their associated groups
         await _patch_user_submit_nodes(session, user, form.submit_nodes, actor_id=actor_id)
 

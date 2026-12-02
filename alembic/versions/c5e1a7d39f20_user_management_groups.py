@@ -27,6 +27,7 @@ depends_on: Union[str, Sequence[str], None] = None
 entity_manager_enum = postgresql.ENUM('APPLICATION', 'MANIFEST', 'MORGRIDGE_AD', name='entity_manager_enum', create_type=False)
 audit_action_enum = postgresql.ENUM(
     'member_added', 'member_removed', 'group_created', 'group_deleted', 'owner_group_changed', 'metadata_changed',
+    'row_created', 'row_deleted', 'login', 'logout', 'impersonation_started', 'impersonation_stopped',
     name='audit_action_enum', create_type=False,
 )
 
@@ -410,6 +411,10 @@ def upgrade() -> None:
         sa.Column('member_group_id', sa.Integer(), nullable=True),
         sa.Column('caused_by', sa.BigInteger(), nullable=True),
         sa.Column('details', postgresql.JSONB(), nullable=True),
+        # The row the entry is about: a table name and that row's primary key, as text so that
+        # string keys (fields_of_science.fos_id) fit too
+        sa.Column('entity', sa.String(length=64), nullable=True),
+        sa.Column('entity_id', sa.String(length=64), nullable=True),
         sa.ForeignKeyConstraint(['actor_id'], ['users.id'], ondelete='SET NULL'),
         sa.ForeignKeyConstraint(['group_id'], ['groups.id']),
         sa.ForeignKeyConstraint(['member_user_id'], ['users.id'], ondelete='SET NULL'),
@@ -421,6 +426,7 @@ def upgrade() -> None:
     op.create_index('ix_audit_log_actor_id', 'audit_log', ['actor_id'], unique=False)
     op.create_index('ix_audit_log_member_user_id', 'audit_log', ['member_user_id'], unique=False)
     op.create_index('ix_audit_log_occurred_at', 'audit_log', ['occurred_at'], unique=False)
+    op.create_index('ix_audit_log_entity', 'audit_log', ['entity', 'entity_id'], unique=False)
 
     # The old views read the tables dropped below
     _drop_views(OLD_VIEW_ORDER)
@@ -468,10 +474,10 @@ def upgrade() -> None:
         }
         bind.execute(
             sa.text("""
-                INSERT INTO audit_log (actor_id, action, group_id, details)
-                VALUES (NULL, 'group_created', :group_id, CAST(:details AS jsonb))
+                INSERT INTO audit_log (actor_id, action, group_id, entity, entity_id, details)
+                VALUES (NULL, 'group_created', :group_id, 'groups', :entity_id, CAST(:details AS jsonb))
             """),
-            {"group_id": group_id, "details": json.dumps(details)},
+            {"group_id": group_id, "entity_id": str(group_id), "details": json.dumps(details)},
         )
         return group_id
 

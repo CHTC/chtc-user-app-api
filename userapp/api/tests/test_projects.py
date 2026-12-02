@@ -202,10 +202,7 @@ def _direct(client, group_id: int) -> dict[tuple, dict]:
 
 
 def _audit(entity: str, entity_id: int) -> list[dict]:
-    return [
-        r for r in audit_rows("action = 'metadata_changed'")
-        if r["details"].get("entity") == entity and r["details"].get("entity_id") == entity_id
-    ]
+    return audit_rows("action = 'metadata_changed' AND entity = :e AND entity_id = :i", e=entity, i=str(entity_id))
 
 
 class TestProjectCreation:
@@ -334,9 +331,11 @@ class TestProjectPermissions:
 
     def test_put_is_audited(self, existing_admin_client, roles):
         project = roles["project"]
+        # Creating the project already logged it getting its groups
+        before = len(_audit("projects", project['id']))
         roles["clients"]["pi"].put(f"/projects/{project['id']}", json={"description": "Audited", "last_contact": "2031-02-03T00:00:00"})
 
-        [entry] = _audit("project", project['id'])
+        [entry] = _audit("projects", project['id'])[before:]
         assert entry['actor_id'] == roles["users"]["pi"]['id']
         changes = entry['details']['changes']
         assert changes['description'] == {"old": project['description'], "new": "Audited"}
@@ -344,7 +343,7 @@ class TestProjectPermissions:
 
         # A PUT that changes nothing writes nothing
         existing_admin_client.put(f"/projects/{project['id']}", json={"description": "Audited"})
-        assert len(_audit("project", project['id'])) == 1
+        assert len(_audit("projects", project['id'])) == before + 1
 
     def test_staff_pointer_change_must_name_a_live_group(self, existing_admin_client, roles):
         assert existing_admin_client.put(f"/projects/{roles['project']['id']}", json={"pi_group_id": 999999999}).status_code == 404

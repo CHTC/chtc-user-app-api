@@ -7,7 +7,7 @@
 - Foreign-key columns use the repo's `_id` suffix: `owner_group_id`, `pi_group_id`, `project_group_id` ([details](#foreign-key-column-naming)) [schema, naming, clarification, autonomous]
 - The design names the project member group both `project_group` and `member_group`; `project_group_id` is used ([details](#project_group-vs-member_group)) [schema, design-issue, autonomous]
 - Effective membership is materialized one row per (group, user, path); each membership write updates only the paths through the edge it adds or removes, under an advisory lock ([details](#materialize-effective-membership-per-path)) [schema, membership, performance, addition, hil]
-- `audit_log.group_id` is nullable and non-group targets (projects, submit nodes, users) are identified in `details` ([details](#audit-log-targets-outside-groups)) [schema, audit, clarification, hil]
+- `audit_log.group_id` is nullable and every entry names the row it is about in `entity` (table name) and `entity_id` columns ([details](#audit-log-targets-outside-groups)) [schema, audit, clarification, hil]
 - Audit log append-only-ness is enforced by the application (no update/delete routes), not by a database trigger ([details](#append-only-audit-log-enforced-in-app)) [audit, clarification, autonomous]
 - The design contradicts itself on who edits a group description; only staff can ([details](#group-description-edit-permission)) [permissions, groups, design-issue, hil]
 - Membership routes move from `/groups/{id}/users` to a `/groups/{id}/members` family that handles user and group members ([details](#replace-groupsidusers-routes-with-members-routes)) [api, groups, clarification, hil]
@@ -32,13 +32,13 @@
 - `AuditLogGet` gains nested `actor`, `member_user` and `member_group` next to the flat ids, through read-only relationships on `AuditLog` ([details](#auditlogget-nests-actor-member-user-and-member-group)) [audit, schema, addition, autonomous]
 - `GET /groups/{id}/access` rows also carry the referenced `group_id`, and a project reached as both pi group and project group appears as two rows ([details](#access-summary-shape)) [api, groups, clarification, autonomous]
 - `/unix_groups` skips members without a username ([details](#unix-group-member-rules)) [api, unix-groups, clarification, autonomous]
-- `PUT /submit_nodes/{id}` logs only fields whose value changed and answers an unknown id with 404 ([details](#submit-node-audit)) [audit, submit-nodes, clarification, autonomous]
+- Submit node changes are logged with the node's group in `group_id`, only fields whose value changed, and `PUT` answers an unknown id with 404 ([details](#submit-node-audit)) [audit, submit-nodes, clarification, autonomous]
 - The query parser now parses ISO 8601 timestamps and a malformed filter is a 400 instead of a 500, on every list route ([details](#query-parser-timestamps-and-400-on-bad-filters)) [api, query-parser, error-handling, addition, autonomous]
 - `POST /projects` with only one of `pi_group_id` / `project_group_id` creates just the missing side; a missing project group also gets a managers group, a missing pi group is created alone ([details](#post-projects-with-one-group-supplied)) [projects, groups, clarification, autonomous]
 - Project viewing (`GET /projects/{id}`, `/users`, `/pis`) is allowed to staff, pi-group effective members and project-group administrators through a dependency local to `projects.py` ([details](#project-view-rule)) [permissions, projects, addition, autonomous]
 - A PUT on a project by a non-staff PI that names `pi_group_id`, `project_group_id`, `accounting_group`, `staff1`, `staff2` or `ticket` is refused even when the value is unchanged ([details](#pi-put-field-restriction)) [permissions, projects, clarification, hil]
 - `DELETE /projects/{id}/users/{uid}` and `/pis/{uid}` answer 404 and name the groups through which a non-direct member still has access ([details](#removal-404-names-the-access-path)) [api, projects, clarification, autonomous]
-- Every change of `users.primary_project_id` (user create, `PATCH /users`, form approval, managed sync) is audited as `metadata_changed` with entity `user` ([details](#primary-project-changes-are-audited)) [audit, users, addition, autonomous]
+- Every change of `users.primary_project_id` (user create, `PATCH /users`, form approval, managed sync) is audited on the user's row ([details](#primary-project-changes-are-audited)) [audit, users, addition, autonomous]
 - `PATCH /users/{id}` accepts `primary_project_id` from staff (null clears it) and ignores it from a user editing themselves ([details](#patch-users-primary_project_id)) [api, users, clarification, autonomous]
 - A managed project sync clears the primary project of a listed user whose entry says `is_primary: false` when that project is currently their primary ([details](#managed-sync-with-is-primary-false-clears-the-primary)) [managed-sync, users, clarification, hil]
 - `PUT /managed/{m}/groups/{id}/users` returns the group's direct `group_members_view` rows, and a project sync on a project without a project group is 404 ([details](#managed-sync-responses)) [managed-sync, api, clarification, autonomous]
@@ -61,11 +61,15 @@
 - Expiry (`expires_at` on groups and projects) and data access (`backing_stores`, `data_access`, their routes and pages) are left out of this update, and project deletion is a hard delete again ([details](#expiry-and-data-access-are-left-out-of-this-update)) [schema, api, ui, data-access, projects, omission, hil]
 - `managed_by` is a column of `groups`, not of `group_members`: a managed sync claims the group and replaces all of its direct user members ([details](#managed_by-moves-from-memberships-to-groups)) [schema, api, managed-sync, migration, ui, deviation, hil]
 - Review fixes: submit nodes must point at a live group, primary-project audit rows name the user as member, `PUT /groups/{id}` refuses `managed_by: null`, and the PI table reads member groups through `/projects/{id}/pi_groups` ([details](#review-fixes-after-the-managed_by-move)) [api, ui, audit, submit-nodes, addition, autonomous]
-- Staff can view the site as another user through `POST /impersonate/{user_id}` and `/impersonate/stop`, only when the API runs with `ALLOW_IMPERSONATE=true`; writes are allowed and audited as the viewed user ([details](#staff-can-view-the-site-as-another-user)) [auth, api, ui, addition, hil]
+- Staff can view the site as another user through `POST /impersonate/{user_id}` and `/impersonate/stop`, only when the API runs with `ALLOW_IMPERSONATE=true`; writes are allowed and audited as the viewed user, naming the staff member in `details` ([details](#staff-can-view-the-site-as-another-user)) [auth, api, ui, addition, hil]
 - PIs and group owners list every user and group to pick members from; of any other user, non-staff see only `id`, `name`, `netid` and `email1`, in every response and filter ([details](#pis-and-group-owners-can-look-up-every-user-and-group)) [api, ui, groups, users, security, deviation, hil]
 - A non-staff group administrator's group page has no Details tab; links into a group send them to Members ([details](#no-details-tab-for-non-staff-group-administrators)) [ui, groups, permissions, clarification, hil]
 - Linked name cells put the link icon before the name in one column; a user's projects table links only the projects they are a PI of, and their groups table links the groups they own, with a sortable Owner check from the new `user_groups_view.is_owner` ([details](#link-icons-lead-the-name-and-follow-the-view-rule)) [ui, schema, users, projects, clarification, hil]
 - The migration gives the pi, managers and project groups it generates a description naming their project ([details](#generated-project-groups-get-a-description-naming-the-project)) [migration, groups, projects, clarification, hil]
+- Every row the API inserts, updates or deletes outside the group tables is logged automatically as `row_created`, `metadata_changed` or `row_deleted`, with the impersonating staff member or API token in `details`, and logins, logouts and impersonation are logged too ([details](#every-write-is-audited-automatically)) [audit, schema, auth, addition, hil]
+- Automatic entries skip `created_at`/`updated_at`, redact the token hash, put changes to a user's row on that user's own log, and show a group deletion's consequences on the group's history ([details](#what-automatic-audit-entries-record)) [audit, users, groups, clarification, autonomous]
+- Bulk ORM `UPDATE`/`DELETE` statements on tracked tables are refused, and the routes that used them now change rows through the session ([details](#bulk-writes-are-refused-so-nothing-skips-the-log)) [audit, api, projects, addition, autonomous]
+- Rows the database removes or changes by itself through foreign key cascades are not logged ([details](#database-cascades-are-not-logged)) [audit, schema, omission, autonomous]
 
 # Detailed
 
@@ -180,13 +184,13 @@ The `DISTINCT (group_id, user_id)` projection is the flat effective set. A GIN i
 
 **Design says:** The audit log schema has `group_id: group.id` (not null) but "Logged changes" includes project metadata, quotas and access entry groups, which have no group.
 
-**What was done:** `audit_log.group_id` is nullable. `details` for `metadata_changed` is `{"entity": "group"|"project"|"submit_node"|"user", "entity_id": int, "changes": {"field": {"old": ..., "new": ...}}}`. Group-related entries still fill `group_id`.
+**What was done:** `audit_log.group_id` is nullable. Every entry names the row it is about in two indexed columns, `entity` (the table name: `groups`, `projects`, `submit_nodes`, `users`, ...) and `entity_id` (its primary key as text), and `details` for `metadata_changed` is `{"changes": {"field": {"old": ..., "new": ...}}}`. Group-related entries still fill `group_id`, and entries about a group have `entity` `groups`.
 
-**Decided by:** HIL (user), 2026-11-03. The user confirmed ("Okay").
+**Decided by:** HIL (user). Nullable `group_id` with the target in `details` was confirmed on 2026-11-03 ("Okay"). Moving the target out of `details` into the `entity` and `entity_id` columns was part of the automatic tracking proposal the user approved on 2026-12-02 ("Yes I prefer that idea"); see [Every write is audited automatically](#every-write-is-audited-automatically).
 
-**Why:** A not-null `group_id` cannot hold a project metadata change.
+**Why:** A not-null `group_id` cannot hold a project metadata change. Once every table is logged, the target needs a column of its own so "everything that happened to project 12" is an indexed lookup.
 
-**Impact:** Querying "everything that happened to project 12" filters on `details->>'entity'` and `details->>'entity_id'`. Staff may prefer a dedicated nullable `project_id` column; that is a small follow-up migration.
+**Impact:** Query `WHERE entity = 'projects' AND entity_id = '12'`. `entity_id` is text so composite keys fit (joined with commas). The columns were added to the uncommitted migration `c5e1a7d39f20`, not a new one.
 
 **Tags:** [schema, audit, clarification, hil]
 
@@ -532,13 +536,13 @@ The `DISTINCT (group_id, user_id)` projection is the flat effective set. A GIN i
 
 **Design says:** Audit log covers "access entry groups"; submit nodes are the login access entries (changelog).
 
-**What was done:** `PUT /submit_nodes/{id}` compares each sent field with the stored value and writes one `metadata_changed` entry (`entity` "submit_node", `group_id` = the group after the change) listing only the fields that changed; nothing is written when nothing changed. An unknown id is 404 as before. Create and delete of submit nodes are not audited (the contract asks for PUT only).
+**What was done:** Submit nodes are logged by the automatic tracking hook. `PUT /submit_nodes/{id}` writes one `metadata_changed` entry (`entity` `submit_nodes`, `group_id` = the group after the change) listing only the fields that changed, and nothing when nothing changed. Creation and deletion write `row_created` and `row_deleted` with the node's group in `group_id`, so all three show on that group's history. A group deletion that clears a node's group writes a `metadata_changed` for the node with `caused_by` pointing at the `group_deleted` entry. An unknown id is 404 as before.
 
-**Decided by:** Autonomous (Claude). The user was not asked.
+**Decided by:** Autonomous (Claude). The user was not asked. Earlier only `PUT` was logged; create and delete came with the automatic tracking the user approved.
 
-**Why:** Matches how group updates are logged.
+**Why:** Submit nodes are the login access entries, so a node gaining or losing its group is an access change and belongs on the group's history.
 
-**Impact:** Creating or deleting a submit node, and the group clearing done by group deletion, are recorded only through the deletion's own entries.
+**Impact:** A group's history shows its nodes being created, renamed, moved and deleted.
 
 **Tags:** [audit, submit-nodes, clarification, autonomous]
 
@@ -616,13 +620,13 @@ The `DISTINCT (group_id, user_id)` projection is the flat effective set. A GIN i
 
 **Design says:** "Metadata changes ... project metadata" are logged; the primary project is silent.
 
-**What was done:** `routes/_util.py::set_primary_project` sets `users.primary_project_id` and writes `metadata_changed` with `{"entity": "user", "entity_id", "changes": {"primary_project_id": {"old", "new"}}}`, doing nothing when the value is unchanged. It is used by `PATCH /users/{id}`, form approval and the managed project sync. `POST /users` writes the same entry as a change from null when `primary_project_id` is given.
+**What was done:** `routes/_util.py::set_primary_project` sets `users.primary_project_id` for `PATCH /users/{id}`, form approval and the managed project sync, doing nothing when the value is unchanged. The automatic tracking hook logs the change as `metadata_changed` on `entity` `users` with `{"changes": {"primary_project_id": {"old", "new"}}}`, in one entry with any other field changed in the same write. `POST /users` with `primary_project_id` is logged as the user's `row_created`, whose `details.values` holds it. Earlier the helper wrote these entries by hand.
 
 **Decided by:** Autonomous (Claude). The user was not asked.
 
 **Why:** The primary project decides where usage is attributed, so changes to it need a trail; the contract asked for it on PATCH and wave 1 left TODOs for the rest.
 
-**Impact:** Entries have no `group_id`; filter on `details->>'entity' = 'user'`.
+**Impact:** Entries have no `group_id`; filter on `entity = 'users'`. They set `member_user_id`, so they appear on the user's own log.
 
 **Tags:** [audit, users, addition, autonomous]
 
@@ -942,9 +946,9 @@ The `DISTINCT (group_id, user_id)` projection is the flat effective set. A GIN i
 
 **Decided by:** HIL (user), 2026-11-06: asked how hard "seeing the UI as another user" would be, approved Claude's cookie-reissue proposal with "Make these changes. You should allow writes well impersonating though", then "You can remove the audit capability, I don't plan to use this in prod. Can you only enable this if I have a ALLOW_IMPERSONATE set to true in a env variable?" and asked for the floating person button with a picker or a logout button. Claude's own choices, the user informed in chat: one-hour expiry capped at the login's own, 404 (not 403) while the flag is off, invalidating running impersonated cookies when the flag goes off, no chaining, allowing staff targets, the database deciding who is staff. The last two lifetime rules came out of the security review the user asked for afterwards.
 
-**Why:** The identity is only ever the login cookie, so reissuing it gives an exact view with no UI-side pretending and no changes to any permission check. The audit log names the viewed user as actor (an `impersonator_id` column was built and then removed at the user's request), which is why the feature is kept off in production by the flag.
+**Why:** The identity is only ever the login cookie, so reissuing it gives an exact view with no UI-side pretending and no changes to any permission check. The audit log names the viewed user as actor (an `impersonator_id` column was built and then removed at the user's request). Since 2026-12-02 the staff member is recorded again, in `details.impersonator_id`, and the session's start and stop are logged; see [Every write is audited automatically](#every-write-is-audited-automatically).
 
-**Impact:** Nothing changes with the flag unset. With it set, audit rows written during a "view as" session are indistinguishable from the user's own, so it is for development and support environments only. `ALLOW_IMPERSONATE` is read per request by the API; `NEXT_PUBLIC_ALLOW_IMPERSONATE` is baked into the UI at build time (2026-11-06, user: "Make sure the UI also needs to have the ALLOW_IMPERSONATE env variable set"). Neither is documented anywhere else yet.
+**Impact:** Nothing changes with the flag unset. With it set, audit rows written during a "view as" session name the viewed user as actor and the staff member in `details.impersonator_id`. The feature is still meant for development and support environments only. `ALLOW_IMPERSONATE` is read per request by the API; `NEXT_PUBLIC_ALLOW_IMPERSONATE` is baked into the UI at build time (2026-11-06, user: "Make sure the UI also needs to have the ALLOW_IMPERSONATE env variable set"). Neither is documented anywhere else yet.
 
 **Tags:** [auth, api, ui, addition, hil]
 
@@ -1003,3 +1007,76 @@ The `DISTINCT (group_id, user_id)` projection is the flat effective set. A GIN i
 **Impact:** Migration only. Project groups created later through the API get no description unless the caller passes one.
 
 **Tags:** [migration, groups, projects, clarification, hil]
+
+## Every write is audited automatically
+
+**Design says:** "Audit log": "Every change writes an append-only audit log entry in the same transaction as the change." The "Logged changes" list names membership, owner group, group creation and deletion, and metadata of groups, quotas, access entry groups and projects. Logins and impersonation are not mentioned.
+
+**What was done:** `services/audit.py` registers an `after_flush` hook on `AuditedSession`, the session class `db.get_async_session` builds. Every row the ORM flushes is logged in the same transaction: inserts as `row_created` (`details.values`), updates as `metadata_changed` (`details.changes`, only columns whose value changed, nothing if none did) and deletes as `row_deleted` (`details.values`, the row's last loaded values), each with `entity` and `entity_id`. The group tables (`groups`, `group_members`, `group_effective_members`) and `audit_log` itself are left to the membership service, whose hand-written entries are unchanged, because one action there spans several rows and links them with `caused_by`.
+
+The actor comes from a request-scoped `AuditContext`: the cookie dependency sets `actor_id` (the user the session runs as) and `impersonator_id`, the API token dependency sets `token_id`, and `session_generator` hands it to the session. Every entry, hand-written or automatic, gets `details.impersonator_id` and `details.token_id` when they are set. New actions `login` (OIDC callback), `logout` (when the cookie is valid), `impersonation_started` and `impersonation_stopped` (actor = the staff member, `member_user_id` = the viewed user) are written by the security routes. `GET /audit_log` and the per-user and per-group routes return `entity` and `entity_id`.
+
+Hand-written entries removed because the hook covers them: user creation and primary project changes, project updates, submit node updates and the reference clearing done by group deletion. `services/access.py::apply_and_audit` is gone.
+
+**Decided by:** HIL (user), 2026-12-02. The user asked "Can the audit log track changes beyond group updates? Can you add the ability to track all actions easily?"; Claude proposed the flush hook, entity columns, request context and the login/logout/impersonation events, keeping the hand-written group entries, and the user replied "Yes I prefer that idea."
+
+**Why:** Hand-written calls covered only the routes someone remembered; new tables and routes are now covered with no extra code. The impersonator has to be recorded because a "view as" write is otherwise indistinguishable from the viewed user's own.
+
+**Alternatives considered:** Postgres triggers, rejected because the database does not know the request's actor or impersonator; explicit `audit.log` calls in every route, rejected as the thing that kept being forgotten.
+
+**Impact:** The log grows by one entry per row written, including form submissions and token permissions. A write made through Core (`session.execute(insert(...))`) or raw SQL is not seen by the hook; only bulk ORM `UPDATE`/`DELETE` is refused (see [Bulk writes are refused so nothing skips the log](#bulk-writes-are-refused-so-nothing-skips-the-log)). The UI's audit table needs the new actions and the entity columns.
+
+**Tags:** [audit, schema, auth, addition, hil]
+
+## What automatic audit entries record
+
+**Design says:** Silent beyond "details: jsonb (old and new values for metadata changes)".
+
+**What was done:** In `services/audit.py::_entry`:
+
+- `created_at` and `updated_at` are never recorded.
+- `tokens.token` (the bcrypt hash) is recorded as `"<redacted>"`; the entry still says it was set or changed.
+- An entry about a `users` row sets `member_user_id` to that user, so changes to a person's record show on `GET /users/{id}/audit_log`. A deleted user's `row_deleted` leaves it null (the foreign key would point at nothing), and a user deleting themselves is logged with a null actor for the same reason.
+- An entry about a `submit_nodes` row sets `group_id` to the node's group.
+- Group deletion clears submit node and project references inside `audit.cause(session, caused_by=<group_deleted id>, reason="group_deleted")`, so those entries carry `caused_by` and `details.reason`. `GET /groups/{id}/audit_log` also returns entries whose `caused_by` is one of that group's `group_deleted` entries.
+- Creating a project logs its `row_created` and then a `metadata_changed` setting `pi_group_id` and `project_group_id`, because the groups are created after the project row.
+
+**Decided by:** Autonomous (Claude). The user was not asked. Claude's proposal said the per-user and per-group views would not be widened; putting user-row entries on the user's own log and deletion consequences on the group's history widens both.
+
+**Why:** A person asking "what changed on my account" expects their own record's changes on their own log; the token hash is not secret on its own but has no use in a log; the deleted group's history otherwise lost what the deletion did to things outside it.
+
+**Impact:** A user's own log now includes edits staff made to their record (name, email, phones, `is_admin`, ...), which they can already see on their profile. Staff should confirm they want that visible.
+
+**Tags:** [audit, users, groups, clarification, autonomous]
+
+## Bulk writes are refused so nothing skips the log
+
+**Design says:** Silent.
+
+**What was done:** A `do_orm_execute` listener on `AuditedSession` raises `RuntimeError` for a bulk ORM `UPDATE` or `DELETE` on any table outside the group tables, since such statements never reach the flush hook. The routes that used them now load the rows and change them through the session: deleting a token permission, replacing a project note's user links, deleting a note, and deleting a project's notes with the project. `PUT /submit_nodes/{id}` and `PATCH /users/{id}` use `update_one_endpoint` instead of their hand-rolled compare-and-log code.
+
+Deleting a project used to query its notes after the delete, when the `user_notes` cascade had already emptied the link table, so its notes were never deleted. It now loads them first.
+
+**Decided by:** Autonomous (Claude). The user was not asked.
+
+**Why:** Without the guard a later bulk statement would change rows silently, and the gap would not show until someone needed the log.
+
+**Impact:** Code that needs a bulk write on a tracked table has to load the rows or write its own `audit.log` entry. The note fix means deleting a project now deletes its notes.
+
+**Tags:** [audit, api, projects, addition, autonomous]
+
+## Database cascades are not logged
+
+**Design says:** "Every change writes an append-only audit log entry."
+
+**What was done:** Nothing. Changes the database makes through `ON DELETE` rules are not logged: `user_notes` rows of a deleted user or project, a user's `primary_project_id` set to null when their primary project is deleted, and other rows removed by a user's deletion.
+
+**Decided by:** Autonomous (Claude). The user was not asked.
+
+**Why:** The flush hook only sees rows the ORM writes. The parent deletion is logged with the row's last values, which is enough to tell what went with it.
+
+**Alternatives considered:** Loading every dependent row before each delete, rejected as costly and easy to get out of step with the schema.
+
+**Impact:** "Why did my primary project become empty" is answered by the project's `row_deleted`, not by an entry on the user.
+
+**Tags:** [audit, schema, omission, autonomous]

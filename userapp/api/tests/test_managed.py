@@ -180,9 +180,8 @@ class TestManagedProjectSync:
         user = plain_user_factory(0)
         existing_admin_client.put(project_url(manager_prefix, project["id"]), json=[{"user_id": user["id"], "is_primary": True}])
 
-        rows = audit_rows(
-            "member_user_id = :u OR (details->>'entity' = 'user' AND (details->>'entity_id')::int = :u)", u=user["id"],
-        )
+        # Everything on the user's own log after their creation
+        rows = audit_rows("member_user_id = :u AND action <> 'row_created'", u=user["id"])
         assert [r["action"] for r in rows] == ["member_added", "metadata_changed"]
         assert rows[0]["details"] is None
         assert rows[1]["details"]["changes"] == {"primary_project_id": {"old": None, "new": project["id"]}}
@@ -277,7 +276,6 @@ class TestManagedProjectSync:
         [entry] = audit_rows("action = 'metadata_changed' AND group_id = :g", g=project["project_group_id"])
         assert entry["actor_id"] == existing_admin_user["id"]
         assert entry["details"] == {
-            "entity": "group", "entity_id": project["project_group_id"],
             "changes": {"managed_by": {"old": "APPLICATION", "new": manager_enum.value}}, "reason": "managed_sync",
         }
 

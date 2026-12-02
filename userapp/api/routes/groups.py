@@ -14,7 +14,6 @@ from userapp.core.services import audit, membership
 from userapp.core.services.access import group_access
 from userapp.db import session_generator
 from userapp.query_parser import get_filter_query_params
-from userapp.api.routes._util import json_value as _json_value
 from userapp.api.routes.security import check_is_admin, check_can_administer_group, \
     check_can_view_group, get_user_from_cookie, is_admin
 from userapp.api.util import list_select_stmt, get_one_endpoint
@@ -125,7 +124,7 @@ async def update_group(
             continue
         old, new = getattr(db_group, field), getattr(group, field)
         if old != new:
-            changes[field] = {"old": _json_value(old), "new": _json_value(new)}
+            changes[field] = {"old": audit.json_value(old), "new": audit.json_value(new)}
             setattr(db_group, field, new)
 
     if changes:
@@ -135,7 +134,7 @@ async def update_group(
             action=AuditActionEnum.metadata_changed,
             actor_id=actor_id,
             group_id=group_id,
-            details={"entity": "group", "entity_id": group_id, "changes": changes},
+            details={"changes": changes},
         )
 
     await session.refresh(db_group)

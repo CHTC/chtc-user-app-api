@@ -18,10 +18,9 @@ from userapp.core.schemas.note import NoteGet
 from userapp.core.models.views import JoinedProjectView as JoinedProjectViewTable, \
     UserSubmitView, UserGroupsView as UserGroupsViewTable
 from userapp.core.models.tables import User as UserTable, Project as ProjectTable, Note as NoteTable
-from userapp.core.models.enum import AuditActionEnum
-from userapp.core.services import audit, membership
+from userapp.core.services import membership
 from userapp.api.load_options import user_load_options
-from userapp.api.routes._util import _patch_user_submit_nodes, set_primary_project, check_filter_columns
+from userapp.api.routes._util import _patch_user_submit_nodes, check_filter_columns
 
 # Rebuild field for those that would cause circular imports
 NoteGet.model_rebuild(_types_namespace={'UserGet': UserGet})
@@ -99,14 +98,6 @@ async def create_user(user: UserPostFull, session=Depends(session_generator), ch
     # Access to a project is membership in its project group; the primary project is stored on the user
     if project is not None:
         await membership.add_member(session, group_id=project.project_group_id, actor_id=actor_id, user_id=created_user_id)
-        # The column was written by the insert, so audit it as the change from nothing
-        await audit.log(
-            session,
-            action=AuditActionEnum.metadata_changed,
-            actor_id=actor_id,
-            member_user_id=created_user_id,
-            details={"entity": "user", "entity_id": created_user_id, "changes": {"primary_project_id": {"old": None, "new": project.id}}},
-        )
 
     # Grant access to the requested submit nodes via their associated groups
     await _patch_user_submit_nodes(session, created_user, user.submit_nodes or [], actor_id=actor_id)
@@ -135,16 +126,10 @@ async def update_user(user_id: int, user: UserPatchFull, session=Depends(session
         user_data_only = UserPatch(**user.model_dump(exclude_unset=True))
         actor_id = user_token.user_id if user_token else None
 
-        # The primary project goes through the helper so the change is audited; it need not be a
-        # project the user belongs to
-        patch_data = user_data_only.model_dump(exclude_unset=True)
-        primary_sent = "primary_project_id" in patch_data
-        new_primary = patch_data.pop("primary_project_id", None)
-        if primary_sent and new_primary is not None:
-            await get_one_endpoint(session, ProjectTable, new_primary)
-        updated_user = await update_one_endpoint(session, UserTable, user_id, UserPatch(**patch_data), load_options=user_load_options)
-        if primary_sent:
-            await set_primary_project(session, updated_user, new_primary, actor_id)
+        # The primary project need not be a project the user belongs to, only an existing one
+        if user_data_only.primary_project_id is not None:
+            await get_one_endpoint(session, ProjectTable, user_data_only.primary_project_id)
+        updated_user = await update_one_endpoint(session, UserTable, user_id, user_data_only, load_options=user_load_options)
 
         # Update Submit Nodes if patched
         if user.submit_nodes is not None:
