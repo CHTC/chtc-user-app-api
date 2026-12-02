@@ -64,6 +64,7 @@
 - Staff can view the site as another user through `POST /impersonate/{user_id}` and `/impersonate/stop`, only when the API runs with `ALLOW_IMPERSONATE=true`; writes are allowed and audited as the viewed user ([details](#staff-can-view-the-site-as-another-user)) [auth, api, ui, addition, hil]
 - PIs and group owners list every user (cut down to picker fields) and every live group, so they can add members; their Groups page shows the groups they are in ([details](#pis-and-group-owners-can-look-up-every-user-and-group)) [api, ui, groups, users, deviation, hil]
 - A non-staff group administrator's group page has no Details tab; links into a group send them to Members ([details](#no-details-tab-for-non-staff-group-administrators)) [ui, groups, permissions, clarification, hil]
+- Linked name cells put the link icon before the name in one column; a user's projects table links only the projects they are a PI of, and their groups table links the groups they own, with a sortable Owner check from the new `user_groups_view.is_owner` ([details](#link-icons-lead-the-name-and-follow-the-view-rule)) [ui, schema, users, projects, clarification, hil]
 
 # Detailed
 
@@ -966,3 +967,17 @@
 **Impact:** Supersedes the Details-page part of the "canAdminister for non-staff" entry's UI description. The Access and History tabs stay for non-staff administrators.
 
 **Tags:** [ui, groups, permissions, clarification, hil]
+
+## Link icons lead the name and follow the view rule
+
+**Design says:** Silent on table layout. The "Permissions" section lets a project be viewed by staff, its PIs and its managers, which is the API's project view rule.
+
+**What was done:** `makeLinkedTextCell` (`src/components/TableCells/TableCells.tsx`) renders the link icon in a fixed-width span before the text, so the icons line up in one column whatever the name's length, and takes an optional `canOpen(row)`; a row that may not be opened keeps the space and shows no icon. A user's projects table (`UserProjectTable`, on `/users/me` and the staff user page) links a project only when the viewer is staff or the row has `is_pi`; the groups table (`UserGroupTable`, on `/users/me`, the staff user page and a non-staff user's Groups page) links a group when the viewer is staff or the row has `is_owner`. For that, `user_groups_view` gained `is_owner` (the user is an effective member of the group's owner group), which the table shows as a sortable "Owner" check column, like the projects table's PI column, and sorts on first by default (owned groups first, then by name). A group the user owns but is not in does not appear, as the table lists the groups they are in.
+
+**Decided by:** HIL (user), 2026-11-06: "On the users /me page if they are not the PI of a project remove the link. On all table please put the link before the name string but in the same cell. That way it is in the same column for every name length." and "In the /me how hard would it be to make it so I can have a similar link to all the groups I am a owner of? ... I would also like to see those groups first or have a column that indicates Owner with a check mark like the PI check that I can sort on." Putting the flag in the view (sortable server-side) instead of a second request was Claude's.
+
+**Why:** A link into a page the reader cannot open only produced the access error; the icon column keeps the names aligned.
+
+**Impact:** Managers (members of the managers group) can open a project page by the API's rule but get no link from their own projects table, since that view does not say who is a manager; they reach it from the Groups page.
+
+**Tags:** [ui, schema, users, projects, clarification, hil]

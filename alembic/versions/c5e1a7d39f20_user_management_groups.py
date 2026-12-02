@@ -119,6 +119,11 @@ NEW_VIEWS = {
             bool_or(cardinality(gem.path) = 1) AS direct,
             jsonb_agg(to_jsonb(gem.path) ORDER BY cardinality(gem.path), gem.path) AS paths,
             jsonb_agg(to_jsonb({_PATH_NAMES}) ORDER BY cardinality(gem.path), gem.path) AS path_names,
+            -- the user administers the group: an effective member of its owner group
+            EXISTS (
+                SELECT 1 FROM group_effective_members o
+                WHERE o.group_id = g.owner_group_id AND o.user_id = gem.user_id
+            ) AS is_owner,
             g.name,
             g.unix_gid,
             g.owner_group_id,
