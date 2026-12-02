@@ -3,12 +3,12 @@ from typing import Optional, Annotated
 from datetime import datetime
 import re
 
-from userapp.core.schemas.general import JoinedProjectView, UserApplicationView as UserApplicationViewSchema, UserGroupView
+from userapp.core.schemas.general import JoinedProjectView, UserApplicationView as UserApplicationViewSchema, UserGroupsView
 from userapp.core.schemas.note import NoteGet
 from userapp.core.schemas.user_submit import UserSubmitGet, UserSubmitPost
 from userapp.core.schemas.general import BaseModel
 from userapp.core.schemas.groups import GroupGet
-from userapp.core.models.enum import RoleEnum, PositionEnum
+from userapp.core.models.enum import PositionEnum
 
 
 class UserTableSchema(BaseModel):
@@ -32,6 +32,7 @@ class UserTableSchema(BaseModel):
     position: Optional[PositionEnum] = Field(default=None)
     created_at: Optional[datetime] = Field(default=None)
     updated_at: Optional[datetime] = Field(default=None)
+    primary_project_id: Optional[int] = Field(default=None)
 
 
 
@@ -85,11 +86,36 @@ class UserGet(BaseModel):
 
 class UserGetFull(UserGet):
 
+    # Survives removal from the project's group, so it need not match an entry in projects
+    primary_project_id: Optional[int] = Field(default=None)
     notes: list["NoteGet"] = Field(default=[])
     submit_nodes: list["UserSubmitGet"] = Field(default=[])
     projects: list["JoinedProjectView"] = Field(default=[])
-    groups: list["UserGroupView"] = Field(default=[])
+    groups: list["UserGroupsView"] = Field(default=[])
     user_forms: list["UserApplicationViewSchema"] = Field(default=[])
+
+
+class UserLookupGet(BaseModel):
+    """What GET /users shows a PI or group owner: enough to pick a user to add, nothing personal"""
+
+    model_config = ConfigDict(extra='ignore')
+
+    id: int
+    name: str
+    username: Optional[str] = Field(default=None)
+    netid: Optional[str] = Field(default=None)
+    email1: Optional[EmailStr] = Field(default=None)
+    active: Optional[bool] = Field(default=None)
+
+
+class MeGet(UserGetFull):
+    """GET /me: the user the session runs as, and the staff member really logged in when that
+    user is being viewed as (null otherwise)"""
+
+    impersonator: Optional[UserGet] = Field(default=None)
+    # Staff, ALLOW_IMPERSONATE=true and not already viewing as someone: the UI offers "View as"
+    can_impersonate: bool = Field(default=False)
+
 
 class UserPost(BaseModel):
 
@@ -117,8 +143,8 @@ class UserPost(BaseModel):
 
 class UserPostFull(UserPost):
 
-    primary_project_id: int
-    primary_project_role: RoleEnum
+    # When given, the user is added to that project's project group
+    primary_project_id: Optional[int] = Field(default=None)
     submit_nodes: Optional[list["UserSubmitPost"]] = Field(default=[])
 
 
@@ -138,6 +164,8 @@ class UserPatch(BaseModel):
     active: Optional[bool] = Field(default=None)
     unix_uid: Optional[int] = Field(default=None)
     position: Optional[PositionEnum] = Field(default=None)
+    # Staff only: a user changing themselves goes through RestrictedUserPatch, which drops it
+    primary_project_id: Optional[int] = Field(default=None)
 
 
 
