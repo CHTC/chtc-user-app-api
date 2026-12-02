@@ -36,7 +36,7 @@
 - The query parser now parses ISO 8601 timestamps and a malformed filter is a 400 instead of a 500, on every list route ([details](#query-parser-timestamps-and-400-on-bad-filters)) [api, query-parser, error-handling, addition, autonomous]
 - `POST /projects` with only one of `pi_group_id` / `project_group_id` creates just the missing side; a missing project group also gets a managers group, a missing pi group is created alone ([details](#post-projects-with-one-group-supplied)) [projects, groups, clarification, autonomous]
 - Project viewing (`GET /projects/{id}`, `/users`, `/pis`) is allowed to staff, pi-group effective members and project-group administrators through a dependency local to `projects.py` ([details](#project-view-rule)) [permissions, projects, addition, autonomous]
-- A PUT on a project by a non-staff PI that names `pi_group_id`, `project_group_id`, `accounting_group`, `staff1` or `staff2` is refused even when the value is unchanged ([details](#pi-put-field-restriction)) [permissions, projects, clarification, autonomous]
+- A PUT on a project by a non-staff PI that names `pi_group_id`, `project_group_id`, `accounting_group`, `staff1`, `staff2` or `ticket` is refused even when the value is unchanged ([details](#pi-put-field-restriction)) [permissions, projects, clarification, hil]
 - `DELETE /projects/{id}/users/{uid}` and `/pis/{uid}` answer 404 and name the groups through which a non-direct member still has access ([details](#removal-404-names-the-access-path)) [api, projects, clarification, autonomous]
 - Every change of `users.primary_project_id` (user create, `PATCH /users`, form approval, managed sync) is audited as `metadata_changed` with entity `user` ([details](#primary-project-changes-are-audited)) [audit, users, addition, autonomous]
 - `PATCH /users/{id}` accepts `primary_project_id` from staff (null clears it) and ignores it from a user editing themselves ([details](#patch-users-primary_project_id)) [api, users, clarification, autonomous]
@@ -584,15 +584,15 @@ The `DISTINCT (group_id, user_id)` projection is the flat effective set. A GIN i
 
 **Design says:** "Members of the pi_group edit the project's metadata"; "pi_group ... Only staff change it."
 
-**What was done:** A non-staff PI whose body names any of `pi_group_id`, `project_group_id`, `accounting_group`, `staff1`, `staff2` gets 403, whether or not the value differs from the stored one. Staff changing `pi_group_id` or `project_group_id` must name a live group (404 otherwise).
+**What was done:** A non-staff PI whose body names any of `pi_group_id`, `project_group_id`, `accounting_group`, `staff1`, `staff2`, `ticket` gets 403, whether or not the value differs from the stored one. Staff changing `pi_group_id` or `project_group_id` must name a live group (404 otherwise). The UI's project form disables the ticket field for non-staff and leaves it out of the body, as it already did for the other five.
 
-**Decided by:** Autonomous (Claude). The user was not asked.
+**Decided by:** The field-set rule and the first five fields: Autonomous (Claude), the user was not asked. `ticket`: HIL (user), 2026-11-06: "PI's shouldn't be able to write the ticket field."
 
-**Why:** Checking the field set rather than the diff keeps the rule independent of what the client last read.
+**Why:** Checking the field set rather than the diff keeps the rule independent of what the client last read. The ticket is staff's reference into their own system.
 
 **Impact:** A UI form that always sends the whole project must omit those fields for PIs.
 
-**Tags:** [permissions, projects, clarification, autonomous]
+**Tags:** [permissions, projects, clarification, hil]
 
 ## Removal 404 names the access path
 
