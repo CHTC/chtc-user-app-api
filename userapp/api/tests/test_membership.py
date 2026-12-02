@@ -27,8 +27,8 @@ def _sql(sql: str, commit: bool = False, **params) -> list[dict]:
 
 def _audit(group_id: int, action: str | None = None) -> list[dict]:
     rows = _sql(
-        "SELECT id, action::text AS action, actor_id, group_id, member_user_id, member_group_id, caused_by, details "
-        "FROM audit_log WHERE group_id = :g ORDER BY id",
+        "SELECT id, action::text AS action, actor_id, group_id, member_user_id, member_group_id, caused_by, details, "
+        "entity, entity_id FROM audit_log WHERE group_id = :g ORDER BY id",
         g=group_id,
     )
     return [r for r in rows if action is None or r["action"] == action]
@@ -688,8 +688,23 @@ class TestSoftDelete:
             assert existing_admin_client.get(f"/submit_nodes?id=eq.{submit_node['id']}").json()[0]['group_id'] is None
             assert existing_admin_client.get(f"/projects/{project['id']}").json()['pi_group_id'] is None
 
-            changes = {(r['details']['entity'], r['details']['entity_id']) for r in _audit(victim_id, 'metadata_changed')}
-            assert changes == {('submit_node', submit_node['id']), ('project', project['id'])}
+            # The cleared references are logged by the audit hook, linked to the deletion
+            [deleted] = _audit(victim_id, 'group_deleted')
+            cleared = _sql(
+                "SELECT entity, entity_id, details FROM audit_log WHERE action = 'metadata_changed' AND caused_by = :c",
+                c=deleted['id'],
+            )
+            assert {(r['entity'], r['entity_id']) for r in cleared} == {
+                ('submit_nodes', str(submit_node['id'])), ('projects', str(project['id'])),
+            }
+            assert all(r['details']['reason'] == 'group_deleted' for r in cleared)
+            assert {next(iter(r['details']['changes'].values()))['old'] for r in cleared} == {victim_id}
+
+            # ... and show up on the deleted group's history
+            history = existing_admin_client.get(f"/groups/{victim_id}/audit_log", params={"page_size": 1000}).json()
+            assert {(r['entity'], r['entity_id']) for r in history if r['caused_by'] == deleted['id'] and r['action'] == 'metadata_changed'} == {
+                ('submit_nodes', str(submit_node['id'])), ('projects', str(project['id'])),
+            }
         finally:
             existing_admin_client.delete(f"/submit_nodes/{submit_node['id']}")
 
@@ -845,9 +860,8 @@ class TestAuditTrail:
 
         [entry] = _audit(group['id'], 'metadata_changed')
         assert entry['actor_id'] == existing_admin_user['id']
+        assert (entry['entity'], entry['entity_id']) == ("groups", str(group['id']))
         assert entry['details'] == {
-            "entity": "group",
-            "entity_id": group['id'],
             "changes": {
                 "description": {"old": "before", "new": "after"},
                 "unix_gid": {"old": None, "new": gid},
@@ -869,7 +883,7 @@ class TestAuditTrail:
         existing_admin_client.put(f"/groups/{group['id']}", json={"managed_by": "MANIFEST"})
 
         [entry] = _audit(group['id'], 'metadata_changed')
-        assert entry['details'] == {"entity": "group", "entity_id": group['id'], "changes": {"managed_by": {"old": "APPLICATION", "new": "MANIFEST"}}}
+        assert entry['details'] == {"changes": {"managed_by": {"old": "APPLICATION", "new": "MANIFEST"}}}
 
 
 class TestMembershipLock:

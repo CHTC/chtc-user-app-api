@@ -195,12 +195,12 @@ def test_user_route_shows_primary_project_changes(existing_admin_client, client_
     user = people[0]  # created with the project as primary
     assert existing_admin_client.patch(f"/users/{user['id']}", json={"primary_project_id": None}).status_code == 200
 
-    own = _entries(client_as(user), f"/users/{user['id']}/audit_log", action="eq.metadata_changed")
-    changes = [r['details']['changes']['primary_project_id'] for r in own if r['details'].get('entity') == 'user']
-    assert sorted(changes, key=lambda c: c['old'] or 0) == [
-        {"old": None, "new": project['id']}, {"old": project['id'], "new": None},
-    ]
-    assert all(r['member_user_id'] == user['id'] for r in own)
+    own = [r for r in _entries(client_as(user), f"/users/{user['id']}/audit_log") if r['entity'] == 'users']
+    [created] = [r for r in own if r['action'] == 'row_created']
+    assert created['details']['values']['primary_project_id'] == project['id']
+    [changed] = [r for r in own if r['action'] == 'metadata_changed']
+    assert changed['details']['changes'] == {"primary_project_id": {"old": project['id'], "new": None}}
+    assert all(r['member_user_id'] == user['id'] and r['entity_id'] == str(user['id']) for r in own)
 
 
 def test_user_route_unknown_user_is_404(existing_admin_client):
@@ -233,9 +233,8 @@ def test_details_round_trip_as_json(existing_admin_client, make_group):
 
     changed = _entries(existing_admin_client, "/audit_log", action="eq.metadata_changed", group_id=f"eq.{group['id']}")
     assert len(changed) == 1
+    assert (changed[0]['entity'], changed[0]['entity_id']) == ("groups", str(group['id']))
     assert changed[0]['details'] == {
-        "entity": "group",
-        "entity_id": group['id'],
         "changes": {
             "description": {"old": None, "new": "new text"},
             "unix_gid": {"old": None, "new": gid},

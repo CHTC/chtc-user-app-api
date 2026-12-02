@@ -2,7 +2,7 @@ import secrets
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select, delete
+from sqlalchemy import select
 from starlette.requests import Request
 from starlette.responses import Response
 from passlib.hash import bcrypt
@@ -83,10 +83,14 @@ async def create_token_permission(request: Request, token_id: int, permission: T
 
 @router.delete("/{token_id}/permissions/{permission_id}", status_code=204)
 async def delete_token_permission(token_id: int, permission_id: int, session=Depends(session_generator)) -> None:
-    await session.execute(
-        delete(TokenPermission).where(
+    # Through the session, not a bulk DELETE, so the removal is audited
+    permission = await session.scalar(
+        select(TokenPermission).where(
             TokenPermission.id == permission_id,
             TokenPermission.token_id == token_id
         )
     )
+    if permission is not None:
+        await session.delete(permission)
+        await session.flush()
 

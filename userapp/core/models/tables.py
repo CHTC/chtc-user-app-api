@@ -349,6 +349,7 @@ class AuditLog(Base):
         Index('ix_audit_log_actor_id', 'actor_id'),
         Index('ix_audit_log_member_user_id', 'member_user_id'),
         Index('ix_audit_log_occurred_at', 'occurred_at'),
+        Index('ix_audit_log_entity', 'entity', 'entity_id'),
     )
     id = Column(BigInteger, primary_key=True)
     occurred_at = Column(TIMESTAMP, nullable=False, server_default=func.now())
@@ -359,8 +360,11 @@ class AuditLog(Base):
     member_group_id = Column(Integer, ForeignKey('groups.id'))
     caused_by = Column(BigInteger, ForeignKey('audit_log.id'))
     details = Column(JSONB)
+    # The row the entry is about: its table name and primary key (text, so string keys fit)
+    entity = Column(String(64))
+    entity_id = Column(String(64))
 
-    # Read-only: the log is written through services.audit.log with plain ids
+    # Read-only: the log is written through services.audit with plain ids
     actor: Mapped[Optional["User"]] = relationship(
         "User", foreign_keys=[actor_id], lazy="selectin", viewonly=True)
     member_user: Mapped[Optional["User"]] = relationship(

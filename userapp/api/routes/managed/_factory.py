@@ -48,8 +48,6 @@ async def _sync_direct_users(session, group: Group, manager: EntityManagerEnum, 
             actor_id=actor_id,
             group_id=group.id,
             details={
-                "entity": "group",
-                "entity_id": group.id,
                 "changes": {"managed_by": {"old": old.value, "new": manager.value}},
                 "reason": "managed_sync",
             },
@@ -144,9 +142,9 @@ def create_managed_router(
         for user_id, entry in desired.items():
             user = await session.get(User, user_id)
             if entry.is_primary:
-                await set_primary_project(session, user, project_id, actor_id)
+                await set_primary_project(session, user, project_id)
             elif user.primary_project_id == project_id:
-                await set_primary_project(session, user, None, actor_id)
+                await set_primary_project(session, user, None)
 
         # Flush so the view reflects the changes
         await session.flush()

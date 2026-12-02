@@ -97,8 +97,8 @@ def audit_rows(where: str = "TRUE", **params) -> list[dict]:
     """Audit entries written since the current test started"""
 
     return db_rows(
-        "SELECT id, action::text AS action, actor_id, group_id, member_user_id, member_group_id, caused_by, details "
-        f"FROM audit_log WHERE id > :mark AND ({where}) ORDER BY id",
+        "SELECT id, action::text AS action, actor_id, group_id, member_user_id, member_group_id, caused_by, details, "
+        f"entity, entity_id FROM audit_log WHERE id > :mark AND ({where}) ORDER BY id",
         mark=_audit_mark, **params,
     )
 

@@ -562,9 +562,9 @@ class TestApprovalMembership:
         removed = {r["group_id"] for r in audit_rows("action = 'member_removed' AND member_user_id = :u", u=user["id"])}
         assert {old_project_group, old_submit_group} <= removed, "Dropped memberships go through remove_member, so they are audited"
 
-        changed = [r["details"] for r in audit_rows(
-            "action = 'metadata_changed' AND details->>'entity' = 'user' AND (details->>'entity_id')::int = :u", u=user["id"])][-1]
-        assert changed["changes"]["primary_project_id"]["new"] == project["id"]
+        changes = [r["details"]["changes"] for r in audit_rows(
+            "action = 'metadata_changed' AND entity = 'users' AND entity_id = :u", u=str(user["id"]))]
+        assert [c["primary_project_id"]["new"] for c in changes if "primary_project_id" in c][-1] == project["id"]
         actors = {r["actor_id"] for r in audit_rows("action = 'member_added' AND member_user_id = :u AND group_id = :g", u=user["id"], g=project["project_group_id"])}
         assert actors == {admin_user["id"]}, "The approving staff member is the actor"
 

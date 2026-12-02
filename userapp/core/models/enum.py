@@ -38,7 +38,16 @@ class AuditActionEnum(Enum):
     group_created = "group_created"
     group_deleted = "group_deleted"
     owner_group_changed = "owner_group_changed"
+    # A row was updated; details.changes holds the old and new value of each changed column
     metadata_changed = "metadata_changed"
+    # A row was inserted or deleted outside the group tables; details.values holds its columns
+    row_created = "row_created"
+    row_deleted = "row_deleted"
+    # Session events: they change no row
+    login = "login"
+    logout = "logout"
+    impersonation_started = "impersonation_started"
+    impersonation_stopped = "impersonation_stopped"
 
 # I decided against using this so I could set the values in just the UI
 # Keeping it here just incase

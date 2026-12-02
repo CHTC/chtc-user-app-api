@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Response, Depends, HTTPException
-from sqlalchemy import delete, select
+from sqlalchemy import select
 
 from userapp.core.schemas.project_note import ProjectNotePost
 from userapp.core.schemas.user_note import UserNoteTableSchema
@@ -7,7 +7,6 @@ from userapp.db import session_generator
 from userapp.query_parser import get_filter_query_params
 from userapp.api.routes.security import check_is_admin, check_can_edit_project, \
     check_can_administer_project_members, get_user_from_cookie, is_admin
-from userapp.api.routes._util import json_value
 from userapp.api.util import list_endpoint, get_one_endpoint, create_one_endpoint, update_one_endpoint, \
     delete_one_endpoint, list_select_stmt
 from userapp.core.schemas.projects import ProjectGet, ProjectGetFull, ProjectPost, ProjectPatch
@@ -17,10 +16,9 @@ from userapp.core.schemas.groups import GroupMemberGet
 from userapp.core.schemas.note import NoteGet, NoteTableSchema, NotePost, NoteGetFull
 from userapp.core.schemas.general import JoinedProjectView as JoinedProjectViewSchema, \
     GroupMembersView as GroupMembersViewSchema, JoinedProjectLookupView, GroupMembersLookupView
-from userapp.core.models.enum import AuditActionEnum
 from userapp.core.models.tables import Project as ProjectTable, Note as NoteTable, UserNote, GroupEffectiveMember, \
     GroupMember
-from userapp.core.services import audit, membership
+from userapp.core.services import membership
 from userapp.core.models.views import JoinedProjectView as JoinedProjectViewTable, \
     GroupMembersView as GroupMembersViewTable
 from userapp.core.schemas.users import UserGet, UserLookupGet
@@ -97,17 +95,19 @@ async def delete_project(project_id: int, session=Depends(session_generator)) ->
     """Delete a project by ID. Its groups stay: they are ordinary groups that other things may reference.
     users.primary_project_id is set to NULL by the database."""
 
+    # The project's notes are found through user_notes, which the database empties when the project
+    # goes, so they are looked up first. Each row is deleted through the session to be audited.
+    notes = (await session.execute(
+        select(NoteTable).where(
+            NoteTable.id.in_(select(UserNote.note_id).where(UserNote.project_id == project_id))
+        )
+    )).scalars().all()
+
     await delete_one_endpoint(session, ProjectTable, project_id)
 
-    await session.execute(
-        delete(NoteTable)
-        .where(
-            NoteTable.id.in_(
-                select(UserNote.note_id)
-                .where(UserNote.project_id == project_id)
-            )
-        )
-    )
+    for note in notes:
+        await session.delete(note)
+    await session.flush()
 
 
 @router.get("/{project_id}", dependencies=[Depends(check_can_view_project)])
@@ -163,7 +163,7 @@ async def create_project(project: ProjectPost, session=Depends(session_generator
 
 
 @router.put("/{project_id}", status_code=200, dependencies=[Depends(check_can_edit_project)])
-async def update_project(project_id: int, project: ProjectPatch, session=Depends(session_generator), is_admin=Depends(is_admin), user_token=Depends(get_user_from_cookie)) -> ProjectGetFull:
+async def update_project(project_id: int, project: ProjectPatch, session=Depends(session_generator), is_admin=Depends(is_admin)) -> ProjectGetFull:
     """Staff change anything; a PI changes everything but the group pointers, accounting group, staff and ticket"""
 
     if not is_admin and project.model_fields_set & STAFF_ONLY_PROJECT_FIELDS:
@@ -176,23 +176,8 @@ async def update_project(project_id: int, project: ProjectPatch, session=Depends
         if group_id is not None:
             await membership.get_live_group(session, group_id)
 
-    db_project = await _get_project_or_404(session, project_id)
-    changes = {}
-    for field, new in project.model_dump(exclude_unset=True).items():
-        old = getattr(db_project, field)
-        if old != new:
-            changes[field] = {"old": json_value(old), "new": json_value(new)}
-
-    updated = await update_one_endpoint(session, ProjectTable, project_id, project, load_options=project_load_options)
-
-    if changes:
-        await audit.log(
-            session,
-            action=AuditActionEnum.metadata_changed,
-            actor_id=_actor_id(user_token),
-            details={"entity": "project", "entity_id": project_id, "changes": changes},
-        )
-    return updated
+    await _get_project_or_404(session, project_id)
+    return await update_one_endpoint(session, ProjectTable, project_id, project, load_options=project_load_options)
 
 
 @router.get("/{project_id}/users", dependencies=[Depends(check_can_view_project)])
@@ -435,14 +420,7 @@ async def update_note_in_project(project_id: int, note_id: int, note: ProjectNot
     updated_note = await update_one_endpoint(session, NoteTable, note_id, note_row)
 
     # Update the user associations
-    await session.execute(
-        delete(UserNote)
-        .where(
-            UserNote.project_id == project_id,
-            UserNote.note_id == note_id,
-            UserNote.user_id.is_not(None)
-        )
-    )
+    await _delete_user_notes(session, project_id, note_id, UserNote.user_id.is_not(None))
 
     user_project_notes = [
         UserNoteTableSchema(
@@ -466,11 +444,16 @@ async def update_note_in_project(project_id: int, note_id: int, note: ProjectNot
 async def delete_note_from_project(project_id: int, note_id: int, session=Depends(session_generator)):
     """Delete a note from a project"""
 
-    await session.execute(
-        delete(UserNote)
-        .where(
-            UserNote.project_id == project_id,
-            UserNote.note_id == note_id
-        )
-    )
+    await _delete_user_notes(session, project_id, note_id)
+
+
+async def _delete_user_notes(session, project_id: int, note_id: int, *conditions) -> None:
+    """Delete a note's user_notes rows in a project one by one, so each deletion is audited"""
+
+    rows = (await session.execute(
+        select(UserNote).where(UserNote.project_id == project_id, UserNote.note_id == note_id, *conditions)
+    )).scalars().all()
+    for row in rows:
+        await session.delete(row)
+    await session.flush()
 
