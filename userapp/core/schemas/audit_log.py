@@ -18,9 +18,11 @@ class AuditLogGet(BaseModel):
     member_group_id: Optional[int] = Field(default=None)
     caused_by: Optional[int] = Field(default=None)
     details: Optional[dict] = Field(default=None)
-    # Null when the id is null, or when the user was deleted (the FK sets the id to null too)
-    actor: Optional["UserGet"] = Field(default=None)
-    member_user: Optional["UserGet"] = Field(default=None)
+    # Null when the id is null, or when the user was deleted (the FK sets the id to null too).
+    # The lookup fields only: group owners and PIs read their groups' logs, and GET /users shows
+    # them no more than this.
+    actor: Optional["UserLookupGet"] = Field(default=None)
+    member_user: Optional["UserLookupGet"] = Field(default=None)
     member_group: Optional[GroupGet] = Field(default=None)
 
 

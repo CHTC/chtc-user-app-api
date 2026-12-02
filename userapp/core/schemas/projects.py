@@ -42,8 +42,9 @@ class FieldsOfScienceGet(BaseModel):
 
 class ProjectGet(ProjectTableSchema):
 
-    staff1: Optional["UserGet"] = Field(default=None, validation_alias='staff1_user')
-    staff2: Optional["UserGet"] = Field(default=None, validation_alias='staff2_user')
+    # Lookup fields only: PIs and project administrators read projects too
+    staff1: Optional["UserLookupGet"] = Field(default=None, validation_alias='staff1_user')
+    staff2: Optional["UserLookupGet"] = Field(default=None, validation_alias='staff2_user')
 
     @field_serializer('url')
     def serialize_url(self, url):
