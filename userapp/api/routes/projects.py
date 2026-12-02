@@ -16,21 +16,23 @@ from userapp.core.schemas.user_project import UserProjectPost, ProjectPiPost, Pr
 from userapp.core.schemas.groups import GroupMemberGet
 from userapp.core.schemas.note import NoteGet, NoteTableSchema, NotePost, NoteGetFull
 from userapp.core.schemas.general import JoinedProjectView as JoinedProjectViewSchema, \
-    GroupMembersView as GroupMembersViewSchema
+    GroupMembersView as GroupMembersViewSchema, JoinedProjectLookupView, GroupMembersLookupView
 from userapp.core.models.enum import AuditActionEnum
 from userapp.core.models.tables import Project as ProjectTable, Note as NoteTable, UserNote, GroupEffectiveMember, \
     GroupMember
 from userapp.core.services import audit, membership
 from userapp.core.models.views import JoinedProjectView as JoinedProjectViewTable, \
     GroupMembersView as GroupMembersViewTable
-from userapp.core.schemas.users import UserGet
+from userapp.core.schemas.users import UserGet, UserLookupGet
+from userapp.api.routes._util import check_filter_columns
 
 # Rebuild fields that use forward references to avoid circular imports
 NoteGet.model_rebuild(_types_namespace={'UserGet': UserGet})
 NoteGetFull.model_rebuild(_types_namespace={'UserGet': UserGet})
-ProjectGet.model_rebuild(_types_namespace={'UserGet': UserGet})
-ProjectGetFull.model_rebuild(_types_namespace={'UserGet': UserGet})
-JoinedProjectViewSchema.model_rebuild(_types_namespace={'UserGet': UserGet})
+ProjectGet.model_rebuild(_types_namespace={'UserLookupGet': UserLookupGet})
+ProjectGetFull.model_rebuild(_types_namespace={'UserLookupGet': UserLookupGet})
+JoinedProjectLookupView.model_rebuild(_types_namespace={'UserLookupGet': UserLookupGet})
+JoinedProjectViewSchema.model_rebuild(_types_namespace={'UserLookupGet': UserLookupGet})
 
 # Fields only staff may change; a PI edits the rest of the project's metadata
 STAFF_ONLY_PROJECT_FIELDS = {"pi_group_id", "project_group_id", "accounting_group", "staff1", "staff2", "ticket"}
@@ -194,11 +196,17 @@ async def update_project(project_id: int, project: ProjectPatch, session=Depends
 
 
 @router.get("/{project_id}/users", dependencies=[Depends(check_can_view_project)])
-async def get_project_users(project_id: int, response: Response, page: int = 0, page_size: int = 100, filter_query_params=Depends(get_filter_query_params), session=Depends(session_generator)) -> list[JoinedProjectViewSchema]:
-    """Get users associated with a project"""
+async def get_project_users(project_id: int, response: Response, page: int = 0, page_size: int = 100, filter_query_params=Depends(get_filter_query_params), session=Depends(session_generator), is_admin=Depends(is_admin)) -> list[JoinedProjectViewSchema] | list[JoinedProjectLookupView]:
+    """Get users associated with a project. A PI or project administrator sees only each user's
+    name, netid and email1, and may filter on the columns it sees."""
 
+    if not is_admin:
+        check_filter_columns(filter_query_params, set(JoinedProjectLookupView.model_fields))
     filter_query_params.append(('project_id', f"eq.{project_id}"))
-    return await list_endpoint(session, JoinedProjectViewTable, response, filter_query_params, page, page_size)
+    rows = await list_endpoint(session, JoinedProjectViewTable, response, filter_query_params, page, page_size)
+    if is_admin:
+        return rows
+    return [JoinedProjectLookupView.model_validate(row) for row in rows]
 
 
 async def _group_id_of(session, project_id: int, column: str, label: str) -> int:
@@ -253,13 +261,19 @@ async def remove_user_from_project(project_id: int, user_id: int, session=Depend
 
 
 @router.get("/{project_id}/pis", dependencies=[Depends(check_can_view_project)])
-async def get_project_pis(project_id: int, response: Response, page: int = 0, page_size: int = 100, filter_query_params=Depends(get_filter_query_params), session=Depends(session_generator)) -> list[GroupMembersViewSchema]:
-    """Users in the project's pi group, directly or through another group"""
+async def get_project_pis(project_id: int, response: Response, page: int = 0, page_size: int = 100, filter_query_params=Depends(get_filter_query_params), session=Depends(session_generator), is_admin=Depends(is_admin)) -> list[GroupMembersViewSchema] | list[GroupMembersLookupView]:
+    """Users in the project's pi group, directly or through another group. Non-staff see only each
+    user's name, netid and email1."""
 
+    if not is_admin:
+        check_filter_columns(filter_query_params, set(GroupMembersLookupView.model_fields))
     project = await _get_project_or_404(session, project_id)
     # A project without a pi group has no PIs; the filter matches nothing
     filter_query_params.append(('group_id', f"eq.{project.pi_group_id if project.pi_group_id is not None else -1}"))
-    return await list_endpoint(session, GroupMembersViewTable, response, filter_query_params, page, page_size)
+    rows = await list_endpoint(session, GroupMembersViewTable, response, filter_query_params, page, page_size)
+    if is_admin:
+        return rows
+    return [GroupMembersLookupView.model_validate(row) for row in rows]
 
 
 @router.post("/{project_id}/pis", status_code=201, dependencies=staff_only)

@@ -116,7 +116,9 @@ class GroupMemberGet(BaseModel):
 
     id: int
     group_id: int
-    member_user: Optional["UserGet"] = Field(default=None)
+    # The lookup fields only: group and project owners read these rows, and GET /users shows
+    # them no more than this
+    member_user: Optional["UserLookupGet"] = Field(default=None)
     member_group: Optional[GroupGet] = Field(default=None)
     created_at: datetime
 

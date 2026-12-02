@@ -95,6 +95,19 @@ class UserGetFull(UserGet):
     user_forms: list["UserApplicationViewSchema"] = Field(default=[])
 
 
+class UserLookupGet(BaseModel):
+    """All a non-staff caller sees of another user: GET /users for a PI or group owner, member
+    lists, audit log entries and a project's staff. Name, netid and email1, plus the id the
+    routes address users by."""
+
+    model_config = ConfigDict(extra='ignore')
+
+    id: int
+    name: str
+    netid: Optional[str] = Field(default=None)
+    email1: Optional[EmailStr] = Field(default=None)
+
+
 class MeGet(UserGetFull):
     """GET /me: the user the session runs as, and the staff member really logged in when that
     user is being viewed as (null otherwise)"""

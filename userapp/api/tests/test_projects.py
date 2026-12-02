@@ -168,14 +168,14 @@ class TestProjects:
         assert s1['id'] == staff1['id'], "staff1 id does not match"
         assert s1['name'] == staff1['name'], "staff1 name does not match"
         assert s1['netid'] == staff1['netid'], "staff1 netid does not match"
-        assert s1['is_admin'] == staff1['is_admin'], "staff1 is_admin does not match"
+        assert 'is_admin' not in s1, "staff1 carries the lookup fields only"
 
         s2 = data['staff2']
         assert s2 is not None, "staff2 should not be null"
         assert s2['id'] == staff2['id'], "staff2 id does not match"
         assert s2['name'] == staff2['name'], "staff2 name does not match"
         assert s2['netid'] == staff2['netid'], "staff2 netid does not match"
-        assert s2['is_admin'] == staff2['is_admin'], "staff2 is_admin does not match"
+        assert 'is_admin' not in s2, "staff2 carries the lookup fields only"
 
 
 @pytest.fixture
@@ -393,6 +393,34 @@ class TestProjectPermissions:
             assert client.get(f"/projects/{project['id']}/pis").status_code == 200, role
             assert client.get("/projects").status_code == 403, role
             assert client.get(f"/projects/{project['id']}/notes").status_code == 403, "Notes stay staff only"
+
+    def test_pi_and_manager_see_name_netid_and_email1_only(self, existing_admin_client, roles):
+        """Non-staff see no more of another user than name, netid and email1, and cannot filter on the rest"""
+        project = roles["project"]
+        target = roles["users"]["target"]
+        assert existing_admin_client.post(f"/projects/{project['id']}/users", json={"user_id": target['id']}).status_code == 201
+        user_fields = {"name", "netid", "email1"}
+        hidden = {"username", "email2", "phone1", "phone2", "is_admin", "active", "unix_uid", "position", "last_note_ticket"}
+
+        for role in ("pi", "manager"):
+            client = roles["clients"][role]
+
+            users = client.get(f"/projects/{project['id']}/users")
+            assert users.status_code == 200, users.text
+            [row] = [u for u in users.json() if u['id'] == target['id']]
+            assert user_fields <= set(row) and not hidden & set(row), (role, sorted(row))
+
+            [pi_row] = client.get(f"/projects/{project['id']}/pis").json()
+            assert set(pi_row) == {"group_id", "user_id", "direct", "paths", "path_names"} | user_fields, role
+
+            for url in (f"/projects/{project['id']}/users", f"/projects/{project['id']}/pis"):
+                assert client.get(url, params={"phone1": "like.555*"}).status_code == 400, (role, url)
+                assert client.get(url, params={"or": "(name.eq.x,unix_uid.gt.0)"}).status_code == 400, (role, url)
+            assert client.get(f"/projects/{project['id']}/users", params={"netid": f"eq.{target['netid']}"}).status_code == 200
+
+        # Staff still get the whole row
+        [staff_row] = [u for u in existing_admin_client.get(f"/projects/{project['id']}/users").json() if u['id'] == target['id']]
+        assert {"phone1", "is_admin", "unix_uid"} <= set(staff_row)
 
 
 class TestProjectMembers:
