@@ -3,6 +3,7 @@ from sqlalchemy import or_, select
 
 from userapp.api.routes.security import check_can_view_group, check_is_admin, check_is_user
 from userapp.api.util import get_one_endpoint, list_select_stmt
+from userapp.core.models.enum import AuditActionEnum
 from userapp.core.models.tables import AuditLog, Group, User
 from userapp.core.schemas.audit_log import AuditLogGet
 from userapp.core.schemas.users import UserGet
@@ -71,13 +72,21 @@ async def get_group_audit_log(
     filter_query_params=Depends(get_filter_query_params),
     session=Depends(session_generator),
 ) -> list[AuditLogGet]:
-    """Everything that happened to the group, and every time it was added to or removed from another
-    group. Deleted groups stay readable: their history is the point."""
+    """Everything that happened to the group, every time it was added to or removed from another
+    group, and what its deletion cleared elsewhere (the access entries that pointed at it). Deleted
+    groups stay readable: their history is the point."""
 
     # Not get_live_group: a deleted group still has a log
     if await session.get(Group, group_id) is None:
         raise HTTPException(status_code=404, detail="Group not found")
-    where = or_(AuditLog.group_id == group_id, AuditLog.member_group_id == group_id)
+    deletion = select(AuditLog.id).where(
+        AuditLog.group_id == group_id, AuditLog.action == AuditActionEnum.group_deleted,
+    )
+    where = or_(
+        AuditLog.group_id == group_id,
+        AuditLog.member_group_id == group_id,
+        AuditLog.caused_by.in_(deletion),
+    )
     return await _list_log(session, response, where, filter_query_params, page, page_size)
 
 

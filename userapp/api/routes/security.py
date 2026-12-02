@@ -18,6 +18,8 @@ from passlib.exc import UnknownHashError
 
 from userapp.api.util import get_one_endpoint
 from userapp.core.models.tables import User as UserTable, Token, Project, GroupEffectiveMember
+from userapp.core.models.enum import AuditActionEnum
+from userapp.core.services import audit
 from userapp.core.services.membership import administers_any_group, is_group_administrator
 from userapp.core.schemas.note import NoteGet
 from userapp.core.schemas.users import MeGet, UserGet
@@ -144,6 +146,11 @@ async def get_user_from_cookie(request: Request, token=Depends(get_login_token))
     # A "view as" cookie stops working the moment the feature is switched off
     if token_data.impersonator_id is not None and not impersonation_enabled():
         return None
+
+    # Every change this request writes is logged as this user's
+    context = audit.request_context(request)
+    context.actor_id = token_data.user_id
+    context.impersonator_id = token_data.impersonator_id
     return token_data
 
 
@@ -219,7 +226,9 @@ async def get_auth_from_api_token(request: Request, session=Depends(session_gene
     )
     if (request.method, route_path) not in set([(p.method.value, p.route) for p in token.permissions]):
         return None
-    
+
+    # Every change this request writes names the token that made it
+    audit.request_context(request).token_id = token.id
     return ApiTokenData(token_id=token.id, is_admin=True)
 
 
@@ -595,6 +604,8 @@ async def oidc_callback(request: Request, response: Response, session=Depends(se
         except Exception:
             raise HTTPException(status_code=500, detail="Failed to fetch user info from OIDC provider")
 
+    await audit.log(session, action=AuditActionEnum.login, actor_id=user.id, entity="users", entity_id=user.id)
+
     # Determine where to send the user after login
     next_path = state_payload.get("next_path") if state_payload else None
 
@@ -621,7 +632,13 @@ async def oidc_callback(request: Request, response: Response, session=Depends(se
 
 
 @router.post("/logout")
-async def logout_user(response: Response):
+async def logout_user(response: Response, user_token=Depends(get_user_from_cookie), session=Depends(session_generator)):
+    # Logged only when the cookie (and its CSRF token) is valid: anyone may call this
+    if user_token is not None:
+        await audit.log(
+            session, action=AuditActionEnum.logout, actor_id=user_token.user_id,
+            entity="users", entity_id=user_token.user_id,
+        )
     response.delete_cookie("login_token")
     return {"message": "Logout successful"}
 
@@ -688,6 +705,10 @@ async def stop_impersonating(
         return gone
 
     _set_login_cookie(response, staff, user_token)
+    await audit.log(
+        session, action=AuditActionEnum.impersonation_stopped, actor_id=staff.id,
+        member_user_id=user_token.user_id, entity="users", entity_id=user_token.user_id,
+    )
     return await _me(session, TokenData(user_id=staff.id, is_admin=bool(staff.is_admin)))
 
 
@@ -702,7 +723,8 @@ async def impersonate_user(
 
     Replaces the login cookie with one for user_id, carrying the target's own is_admin and the
     staff member's id as impersonator_id. From then on every request, read or write, is permitted
-    and answered exactly as it would be for that user, and audit rows name that user as the actor.
+    and answered exactly as it would be for that user, and audit rows name that user as the actor
+    and the staff member in details.impersonator_id.
     Expires after an hour. Calling it while already viewing as someone restarts from the staff
     member, it never chains.
     """
@@ -729,5 +751,9 @@ async def impersonate_user(
         response, target, user_token,
         expires_at=datetime.now(timezone.utc) + timedelta(minutes=IMPERSONATION_MINUTES),
         impersonator_id=staff.id,
+    )
+    await audit.log(
+        session, action=AuditActionEnum.impersonation_started, actor_id=staff.id,
+        member_user_id=target.id, entity="users", entity_id=target.id,
     )
     return await _me(session, TokenData(user_id=target.id, is_admin=bool(target.is_admin), impersonator_id=staff.id))

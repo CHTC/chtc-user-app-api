@@ -226,9 +226,9 @@ def _submit_node_audit(submit_node_id: int) -> list[dict]:
                 result = await conn.execute(
                     text(
                         "SELECT actor_id, group_id, details FROM audit_log WHERE action = 'metadata_changed' "
-                        "AND details->>'entity' = 'submit_node' AND (details->>'entity_id')::int = :i ORDER BY id"
+                        "AND entity = 'submit_nodes' AND entity_id = :i ORDER BY id"
                     ),
-                    {"i": submit_node_id},
+                    {"i": str(submit_node_id)},
                 )
                 return [dict(row._mapping) for row in result]
         finally:

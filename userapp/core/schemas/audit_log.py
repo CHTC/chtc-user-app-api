@@ -18,6 +18,9 @@ class AuditLogGet(BaseModel):
     member_group_id: Optional[int] = Field(default=None)
     caused_by: Optional[int] = Field(default=None)
     details: Optional[dict] = Field(default=None)
+    # The row the entry is about: its table name and primary key
+    entity: Optional[str] = Field(default=None)
+    entity_id: Optional[str] = Field(default=None)
     # Null when the id is null, or when the user was deleted (the FK sets the id to null too)
     actor: Optional["UserGet"] = Field(default=None)
     member_user: Optional["UserGet"] = Field(default=None)
@@ -34,3 +37,5 @@ class AuditLogPost(BaseModel):
     member_group_id: Optional[int] = Field(default=None)
     caused_by: Optional[int] = Field(default=None)
     details: Optional[dict] = Field(default=None)
+    entity: Optional[str] = Field(default=None)
+    entity_id: Optional[str] = Field(default=None)

@@ -505,30 +505,19 @@ async def delete_group(session: AsyncSession, *, group_id: int, actor_id: int | 
             details={"old": group_id, "new": None, "reason": "group_deleted"},
         )
 
-    # Access entries that pointed at the group keep existing but grant access to no one
+    # Access entries that pointed at the group keep existing but grant access to no one. The audit
+    # hook logs each cleared reference, linked to the deletion.
     references = (
-        ("submit_node", SubmitNode, SubmitNode.group_id, "group_id"),
-        ("project", Project, Project.pi_group_id, "pi_group_id"),
-        ("project", Project, Project.project_group_id, "project_group_id"),
+        (SubmitNode, SubmitNode.group_id, "group_id"),
+        (Project, Project.pi_group_id, "pi_group_id"),
+        (Project, Project.project_group_id, "project_group_id"),
     )
-    for entity, model, column, field in references:
-        rows = (await session.execute(select(model).where(column == group_id))).scalars().all()
-        for row in rows:
-            setattr(row, field, None)
-            await audit.log(
-                session,
-                action=AuditActionEnum.metadata_changed,
-                actor_id=actor_id,
-                group_id=group_id,
-                caused_by=deleted.id,
-                details={
-                    "entity": entity,
-                    "entity_id": row.id,
-                    "changes": {field: {"old": group_id, "new": None}},
-                    "reason": "group_deleted",
-                },
-            )
-    await session.flush()
+    with audit.cause(session, caused_by=deleted.id, reason="group_deleted"):
+        for model, column, field in references:
+            rows = (await session.execute(select(model).where(column == group_id))).scalars().all()
+            for row in rows:
+                setattr(row, field, None)
+        await session.flush()
 
     await recompute_effective_membership(session)
 
@@ -571,7 +560,7 @@ async def allocate_unix_gid(session: AsyncSession, *, group_id: int, actor_id: i
         action=AuditActionEnum.metadata_changed,
         actor_id=actor_id,
         group_id=group_id,
-        details={"entity": "group", "entity_id": group_id, "changes": {"unix_gid": {"old": None, "new": gid}}, "reason": "allocated"},
+        details={"changes": {"unix_gid": {"old": None, "new": gid}}, "reason": "allocated"},
     )
     await session.refresh(group)
     return group

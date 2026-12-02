@@ -632,10 +632,10 @@ class TestRemovePrimaryMembership:
             existing_admin_client.delete(f"/projects/{other['id']}")
 
 
-def _user_audit(user_id: int) -> list[dict]:
+def _user_audit(user_id: int, action: str = "metadata_changed") -> list[dict]:
+    """details of the entries about the user's own row"""
     return [
-        r["details"] for r in audit_rows("action = 'metadata_changed'")
-        if r["details"].get("entity") == "user" and r["details"].get("entity_id") == user_id
+        r["details"] for r in audit_rows("action = :a AND entity = 'users' AND entity_id = :i", a=action, i=str(user_id))
     ]
 
 
@@ -648,7 +648,10 @@ class TestPrimaryProjectOnUsers:
         [joined] = user["projects"]
         assert joined["project_id"] == project["id"] and joined["is_primary"] is True and joined["direct"] is True
         assert [g["group_id"] for g in user["groups"]] == [project["project_group_id"]]
-        assert _user_audit(user["id"]) == [{"entity": "user", "entity_id": user["id"], "changes": {"primary_project_id": {"old": None, "new": project["id"]}}}]
+        # The insert writes the column, so the creation entry carries it
+        [created] = _user_audit(user["id"], "row_created")
+        assert created["values"]["primary_project_id"] == project["id"]
+        assert _user_audit(user["id"]) == []
 
     def test_create_with_null_submit_nodes(self, plain_user_factory):
         """submit_nodes is optional on creation; null means the same as an empty list"""
@@ -674,12 +677,14 @@ class TestPrimaryProjectOnUsers:
         assert response.json()["primary_project_id"] == project["id"]
         assert response.json()["projects"] == [], "The primary project does not grant membership"
 
-        # Same value again, and unrelated edits, are not audited
+        # Sending the same value again changes nothing, so only the rename is logged
         existing_admin_client.patch(f"/users/{user['id']}", json={"primary_project_id": project["id"], "name": "Renamed"})
         assert existing_admin_client.patch(f"/users/{user['id']}", json={"primary_project_id": None}).status_code == 200
 
-        assert [d["changes"]["primary_project_id"] for d in _user_audit(user["id"])] == [
-            {"old": None, "new": project["id"]}, {"old": project["id"], "new": None},
+        assert [d["changes"] for d in _user_audit(user["id"])] == [
+            {"primary_project_id": {"old": None, "new": project["id"]}},
+            {"name": {"old": user["name"], "new": "Renamed"}},
+            {"primary_project_id": {"old": project["id"], "new": None}},
         ]
 
     def test_patch_with_unknown_project(self, existing_admin_client: Client, plain_user_factory):

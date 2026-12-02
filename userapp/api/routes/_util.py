@@ -1,43 +1,20 @@
-from datetime import datetime
-from enum import Enum
-
 from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from userapp.core.models.enum import AuditActionEnum
 from userapp.core.models.tables import User, GroupMember, SubmitNode
 from userapp.core.schemas.user_submit import UserSubmitPost
-from userapp.core.services import audit, membership
+from userapp.core.services import membership
 
 
-def json_value(value):
-    """Audit details are JSONB, which has neither datetime nor enum"""
+async def set_primary_project(session: AsyncSession, user: User, project_id: int | None) -> None:
+    """Sets users.primary_project_id. The primary project need not match a current membership, so
+    nothing else changes. The audit log records the change like any other column of the user."""
 
-    if isinstance(value, datetime):
-        return value.isoformat()
-    if isinstance(value, Enum):
-        return value.value
-    return value
-
-
-async def set_primary_project(session: AsyncSession, user: User, project_id: int | None, actor_id: int | None) -> None:
-    """Sets users.primary_project_id and audits the change. The primary project need not match a
-    current membership, so nothing else changes. The user is the entry's member so it shows up on
-    their own log."""
-
-    old = user.primary_project_id
-    if old == project_id:
+    if user.primary_project_id == project_id:
         return
     user.primary_project_id = project_id
     await session.flush()
-    await audit.log(
-        session,
-        action=AuditActionEnum.metadata_changed,
-        actor_id=actor_id,
-        member_user_id=user.id,
-        details={"entity": "user", "entity_id": user.id, "changes": {"primary_project_id": {"old": old, "new": project_id}}},
-    )
 
 
 async def _patch_user_submit_nodes(
