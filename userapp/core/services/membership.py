@@ -128,6 +128,21 @@ _DESCENDANTS_SQL = """
     SELECT DISTINCT id FROM d WHERE id <> :gid
 """
 
+# Groups that contain :gid, directly or transitively
+_ANCESTORS_SQL = """
+    WITH RECURSIVE a(id, path) AS (
+        SELECT gm.group_id, ARRAY[gm.group_id]
+        FROM group_members gm
+        WHERE gm.member_group_id = :gid
+        UNION ALL
+        SELECT gm.group_id, a.path || gm.group_id
+        FROM a
+        JOIN group_members gm ON gm.member_group_id = a.id
+        WHERE NOT gm.group_id = ANY(a.path)
+    )
+    SELECT DISTINCT id FROM a WHERE id <> :gid
+"""
+
 
 # Every path from an ancestor down to :gid, as [ancestor, ..., :gid]
 _MEMBER_OF_PATHS_SQL = """
@@ -162,6 +177,11 @@ async def recompute_effective_membership(session: AsyncSession) -> None:
 
 async def descendant_group_ids(session: AsyncSession, group_id: int) -> set[int]:
     result = await session.execute(text(_DESCENDANTS_SQL), {"gid": group_id})
+    return set(result.scalars())
+
+
+async def ancestor_group_ids(session: AsyncSession, group_id: int) -> set[int]:
+    result = await session.execute(text(_ANCESTORS_SQL), {"gid": group_id})
     return set(result.scalars())
 
 
