@@ -62,6 +62,8 @@
 - `managed_by` is a column of `groups`, not of `group_members`: a managed sync claims the group and replaces all of its direct user members ([details](#managed_by-moves-from-memberships-to-groups)) [schema, api, managed-sync, migration, ui, deviation, hil]
 - Review fixes: submit nodes must point at a live group, primary-project audit rows name the user as member, `PUT /groups/{id}` refuses `managed_by: null`, and the PI table reads member groups through `/projects/{id}/pi_groups` ([details](#review-fixes-after-the-managed_by-move)) [api, ui, audit, submit-nodes, addition, autonomous]
 - Staff can view the site as another user through `POST /impersonate/{user_id}` and `/impersonate/stop`, only when the API runs with `ALLOW_IMPERSONATE=true`; writes are allowed and audited as the viewed user ([details](#staff-can-view-the-site-as-another-user)) [auth, api, ui, addition, hil]
+- PIs and group owners list every user (cut down to picker fields) and every live group, so they can add members; their Groups page shows the groups they are in ([details](#pis-and-group-owners-can-look-up-every-user-and-group)) [api, ui, groups, users, deviation, hil]
+- A non-staff group administrator's group page has no Details tab; links into a group send them to Members ([details](#no-details-tab-for-non-staff-group-administrators)) [ui, groups, permissions, clarification, hil]
 
 # Detailed
 
@@ -936,3 +938,31 @@
 **Impact:** Nothing changes with the flag unset. With it set, audit rows written during a "view as" session are indistinguishable from the user's own, so it is for development and support environments only. `ALLOW_IMPERSONATE` is read per request by the API; `NEXT_PUBLIC_ALLOW_IMPERSONATE` is baked into the UI at build time (2026-11-06, user: "Make sure the UI also needs to have the ALLOW_IMPERSONATE env variable set"). Neither is documented anywhere else yet.
 
 **Tags:** [auth, api, ui, addition, hil]
+
+## PIs and group owners can look up every user and group
+
+**Design says:** The "Access management UI" section has PIs and managers adding members to their groups; the "Permissions" section gives non-staff access only to the groups they administer and says nothing about listing users. The earlier entry on group permissions made `GET /users` staff-only and `GET /groups` return only the groups a non-staff user administers, which left their "Add user" picker empty and their "Add group" picker limited to their own groups.
+
+**What was done:** A caller is a *group administrator* when staff or an effective member of some live group's owner group (`membership.administers_any_group`; PIs qualify because the pi group owns the managers group). `GET /users`: staff get the full record as before; a group administrator gets every user but only `id`, `name`, `username`, `netid`, `email1`, `active` (`UserLookupGet`) and may filter only on those columns (anything else, including inside `or=(...)`, is a 400, so hidden fields cannot be probed through filters); everyone else is still 403. `GET /groups`: a group administrator gets every live group, or only the groups they administer with `administered=true`; a user who administers nothing still gets an empty list; `include_deleted` stays staff-only. UI: the pickers are unchanged (they already read `/users` and `/groups`); the Groups page for a non-staff user now shows the groups they are in (`UserGroupTable` on `/users/{me}/groups`) with a link into the ones they administer, read from `/groups?administered=true`. Tests in `test_user_directory.py`.
+
+**Decided by:** HIL (user), 2026-11-06: "update the api to allow PIs to see all users and groups? For the Group table for PI's we should just show the groups they are in but when they go to add users and groups to groups they manage they should see them all as options." Claude's own choices, the user informed in chat: "PI" read as "administers at least one group" (covers group owners too, which the same pickers serve), the cut-down user record and the filter whitelist, `administered=true` as the switch for the table's links.
+
+**Why:** The pickers need the whole directory, and nothing in the current data model gives a PI a narrower sensible set. Returning the full user record to every group owner would hand out phone numbers and unix ids to anyone who owns a group, so the lookup is limited to what a picker shows.
+
+**Impact:** Behaviour change for non-staff callers of `GET /groups`: the plain list is now every live group, not the administered ones. Any user who owns a group can enumerate all users' names, usernames, netids and emails.
+
+**Tags:** [api, ui, groups, users, deviation, hil]
+
+## No Details tab for non-staff group administrators
+
+**Design says:** "Only staff edit group metadata" (Permissions); the "Access management UI" section describes the group page's members management for owners and says nothing about them seeing the metadata.
+
+**What was done:** `GroupShell` leaves the Details page out of a group's tabs unless the viewer is staff, and `/groups/details/?id=N`, which every link into a group points at, redirects a non-staff viewer to `/groups/members/?id=N`. The API is unchanged: `GET /groups/{id}` still answers for the group's administrators, the UI just does not present a page for it.
+
+**Decided by:** HIL (user), 2026-11-06: "Lets drop group details for non admins as well. We don't need to hide the info but we don't need to show it."
+
+**Why:** The details form is read-only for non-staff and showed nothing they act on; Members is the page they come for.
+
+**Impact:** Supersedes the Details-page part of the "canAdminister for non-staff" entry's UI description. The Access and History tabs stay for non-staff administrators.
+
+**Tags:** [ui, groups, permissions, clarification, hil]
