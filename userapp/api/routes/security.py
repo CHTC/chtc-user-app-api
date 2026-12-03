@@ -667,7 +667,8 @@ def _set_login_cookie(response: Response, user: UserTable, current: TokenData, e
     ends = min(login_ends, expires_at) if expires_at else login_ends
     token = create_login_token(
         expires_delta=ends - datetime.now(timezone.utc),
-        user_id=user.id, is_admin=user.is_admin, session_id=current.session_id, **extra,
+        # users.is_admin is nullable; a null in the cookie would fail TokenData on every later request
+        user_id=user.id, is_admin=bool(user.is_admin), session_id=current.session_id, **extra,
     )
     response.set_cookie("login_token", f"Bearer {token}", httponly=True, samesite="strict")
 
