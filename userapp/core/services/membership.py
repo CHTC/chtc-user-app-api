@@ -676,8 +676,11 @@ async def administers_any_group(session: AsyncSession, user_id: int) -> bool:
 
 
 async def administrable_group_ids(session: AsyncSession, user_id: int) -> set[int]:
+    """Live groups the user administers; deleted ones do not count, as in administers_any_group"""
+
     result = await session.execute(
         select(Group.id).where(
+            Group.deleted_at.is_(None),
             Group.owner_group_id.in_(
                 select(GroupEffectiveMember.group_id).where(GroupEffectiveMember.user_id == user_id)
             )
