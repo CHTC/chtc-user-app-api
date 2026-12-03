@@ -133,7 +133,9 @@ async def create_project(project: ProjectPost, session=Depends(session_generator
     if pi_group_id is None and project_group_id is None:
         await membership.create_project_groups(session, actor_id=actor_id, project=created)
     else:
-        # Only the group that is missing is created, around the one staff supplied
+        # Only the group that is missing is created, around the one staff supplied. The lock is taken
+        # before the names are picked, as create_project_groups does, so two requests never pick the same one.
+        await membership.lock_membership(session)
         slug = membership.slugify_group_name(created.name) or "project"
         created_for = {"entity": "project", "entity_id": created.id}
         if pi_group_id is None:
