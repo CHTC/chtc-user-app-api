@@ -70,6 +70,7 @@
 - Automatic entries skip `created_at`/`updated_at`, redact the token hash, put changes to a user's row on that user's own log, and show a group deletion's consequences on the group's history ([details](#what-automatic-audit-entries-record)) [audit, users, groups, clarification, autonomous]
 - Bulk ORM `UPDATE`/`DELETE` statements on tracked tables are refused, and the routes that used them now change rows through the session ([details](#bulk-writes-are-refused-so-nothing-skips-the-log)) [audit, api, projects, addition, autonomous]
 - Rows the database removes or changes by itself through foreign key cascades are not logged ([details](#database-cascades-are-not-logged)) [audit, schema, omission, autonomous]
+- Effective membership is updated per edge (only the paths through the added or removed membership) instead of rewritten in full on every write ([details](#effective-membership-is-updated-per-edge)) [schema, membership, performance, deviation, hil]
 
 # Detailed
 
@@ -169,7 +170,7 @@
 
 **Alternatives considered:** Incremental recompute of affected groups only (more code, same lock); computing paths at read time (recursive query per page view).
 
-**Impact:** Each membership write costs a full recompute, serialized across writers. Measure once real data is loaded; if it is too slow, switch to recomputing only the ancestors of the changed group.
+**Impact:** Each membership write costs a full recompute, serialized across writers. Measure once real data is loaded; if it is too slow, switch to recomputing only the ancestors of the changed group. Superseded: see [Effective membership is updated per edge](#effective-membership-is-updated-per-edge).
 
 **Tags:** [schema, membership, performance, addition, autonomous]
 
@@ -1073,3 +1074,26 @@ Deleting a project used to query its notes after the delete, when the `user_note
 **Impact:** "Why did my primary project become empty" is answered by the project's `row_deleted`, not by an entry on the user.
 
 **Tags:** [audit, schema, omission, autonomous]
+
+## Effective membership is updated per edge
+
+**Design says:** "Every membership change recomputes it in the same transaction."
+
+**What was done:** `add_member` and `remove_member` no longer rewrite `group_effective_members`. They change only the rows for paths through the edge, in the same transaction and under the same global advisory lock:
+- User U added to G: one row for each path that ends at G (G itself and every path from an ancestor down to G).
+- User U removed from G: the rows for U whose path ends at G.
+- Group H added to G: every path to G joined to every path from H down to a group holding a user directly, skipping any join that would repeat a group.
+- Group H removed from G: the rows whose path steps from G straight to H.
+- Group deleted: the rows whose path contains it.
+
+The migration now creates the GIN index on `path` and the `path[1] = group_id` check that the model already declared. The full rewrite (`recompute_effective_membership`) stays as the definition: the migration fills the table with it, and `TestIncrementalPaths` runs 120 random adds, removes and a deletion, comparing the table with a full rewrite after each step.
+
+**Decided by:** HIL (user), 2026-12-03, after review found that a managed sync of N users rewrote the whole table N times while holding the lock: "take the recompute approach. The full rebuild was stupid." Claude's own choices, the user informed in chat: keeping one global lock rather than locking per group (two concurrent group adds with disjoint ancestor sets could each pass the cycle check and close a loop), and deleting a group by path containment.
+
+**Why:** A write now touches the rows it changes, so the lock is held briefly and bulk callers need no batching.
+
+**Alternatives considered:** Batching the full rewrite once per request (tried first, replaced); per-group locks (rejected for the cycle race above).
+
+**Impact:** Membership writes cost in proportion to the paths through the changed edge, not the table size. Anything that writes `group_members` outside `services.membership` would now leave the table stale; the module is still the only writer.
+
+**Tags:** [schema, membership, performance, deviation, hil]

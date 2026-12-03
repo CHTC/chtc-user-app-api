@@ -85,6 +85,51 @@ def _member_ids(client, group_id: int) -> set[int]:
     return {m["user_id"] for m in response.json()}
 
 
+def _effective_rows(group_ids: list[int]) -> set[tuple]:
+    rows = _sql("SELECT group_id, user_id, path FROM group_effective_members WHERE group_id = ANY(:ids)", ids=group_ids)
+    return {(r["group_id"], r["user_id"], tuple(r["path"])) for r in rows}
+
+
+def _rewritten_rows(group_ids: list[int]) -> set[tuple]:
+    """What the full rewrite would put in group_effective_members for these roots"""
+    from userapp.core.services.membership import RECOMPUTE_INSERT_SQL
+
+    select_sql = RECOMPUTE_INSERT_SQL.replace("INSERT INTO group_effective_members (group_id, user_id, path)", "")
+    rows = _sql(f"SELECT * FROM ({select_sql}) AS full_rewrite(group_id, user_id, path) WHERE group_id = ANY(:ids)", ids=group_ids)
+    return {(r["group_id"], r["user_id"], tuple(r["path"])) for r in rows}
+
+
+class TestIncrementalPaths:
+
+    def test_incremental_paths_match_a_full_rewrite(self, existing_admin_client, make_group, people):
+        """Each add and remove updates only the paths through its edge; after any sequence of them,
+        and a group deletion, the table holds exactly what a full rewrite would"""
+        rng = random.Random(20261203)
+        groups = [make_group()['id'] for _ in range(6)]
+        users = [p['id'] for p in people]
+        client = existing_admin_client
+
+        for step in range(120):
+            g = rng.choice(groups)
+            if rng.random() < 0.5:
+                u = rng.choice(users)
+                if rng.random() < 0.6:
+                    client.post(f"/groups/{g}/members", json={"user_id": u})  # 409 when already in
+                else:
+                    client.delete(f"/groups/{g}/members/users/{u}")  # 404 when not in
+            else:
+                m = rng.choice(groups)
+                if rng.random() < 0.6:
+                    client.post(f"/groups/{g}/members", json={"group_id": m})  # 400 on a cycle
+                else:
+                    client.delete(f"/groups/{g}/members/groups/{m}")
+            if step == 80:
+                assert client.delete(f"/groups/{groups[0]}").status_code == 204
+            assert _effective_rows(groups) == _rewritten_rows(groups), f"diverged at step {step}"
+
+        assert _effective_rows(groups), "the sequence should leave some effective membership to compare"
+
+
 class TestEffectiveMembership:
 
     def test_direct_and_nested_membership_with_paths(self, existing_admin_client, make_group, people, group_member):

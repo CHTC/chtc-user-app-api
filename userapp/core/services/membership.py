@@ -1,8 +1,9 @@
 """Group membership, ownership and lifecycle.
 
 Every writer of group_members, groups.owner_group_id or group deletion goes through here so that
-the cycle checks run under one lock and group_effective_members is rewritten in the same
-transaction as the change. Routes never touch those tables directly.
+the cycle checks run under one lock and group_effective_members is kept in step in the same
+transaction as the change: each edge added or removed inserts or deletes only the paths through
+it. Routes never touch those tables directly.
 """
 import re
 from typing import Literal
@@ -16,14 +17,16 @@ from userapp.core.models.tables import Group, GroupMember, GroupEffectiveMember,
 from userapp.core.services import audit
 
 # Taken by every membership/ownership writer (pg_advisory_xact_lock), so the cycle checks and
-# the recompute below never interleave with another writer's.
+# the path updates below never interleave with another writer's.
 EFFECTIVE_MEMBERSHIP_LOCK_KEY = 0x55534552
 
 GROUP_NAME_MAX = 32
 
 # One row per distinct path from a group down to a user. The path guard stops a cycle that
 # slipped in (for example through a manual edit) from recursing forever; deleted groups are not
-# roots, and have no memberships left to traverse.
+# roots, and have no memberships left to traverse. The full rewrite is the definition the
+# incremental statements below must agree with (tests compare the two); the migration uses it to
+# fill the table, and recompute_effective_membership repairs it.
 RECOMPUTE_DELETE_SQL = "DELETE FROM group_effective_members"
 RECOMPUTE_INSERT_SQL = """
     WITH RECURSIVE r(root_id, group_id, path) AS (
@@ -42,6 +45,71 @@ RECOMPUTE_INSERT_SQL = """
     FROM r
     JOIN group_members gm ON gm.group_id = r.group_id
     WHERE gm.member_user_id IS NOT NULL
+"""
+
+# Every path that ends at :gid, as [root, ..., :gid], from each live root: :gid itself and every
+# group that contains it. A user directly in :gid is reached through exactly these paths.
+_PATHS_TO_GROUP_CTE = """
+    up(id, path) AS (
+        SELECT CAST(:gid AS integer), ARRAY[CAST(:gid AS integer)]
+        UNION ALL
+        SELECT gm.group_id, gm.group_id || up.path
+        FROM up
+        JOIN group_members gm ON gm.member_group_id = up.id
+        WHERE NOT gm.group_id = ANY(up.path)
+    )
+"""
+
+# User :uid joined group :gid: one row per path to :gid
+_ADD_USER_EDGE_SQL = f"""
+    WITH RECURSIVE {_PATHS_TO_GROUP_CTE}
+    INSERT INTO group_effective_members (group_id, user_id, path)
+    SELECT up.id, :uid, up.path
+    FROM up
+    JOIN groups g ON g.id = up.id AND g.deleted_at IS NULL
+"""
+
+# User :uid left group :gid: the rows whose path ends at :gid are the ones that went through that
+# edge (a path ends at the group that holds the user directly)
+_REMOVE_USER_EDGE_SQL = """
+    DELETE FROM group_effective_members
+    WHERE user_id = :uid AND path[cardinality(path)] = :gid
+"""
+
+# Group :mid joined group :gid: every path to :gid followed by every path from :mid down to a
+# group holding a user directly. The overlap guard keeps paths simple, as the full rewrite does.
+_ADD_GROUP_EDGE_SQL = f"""
+    WITH RECURSIVE {_PATHS_TO_GROUP_CTE},
+    down(id, path) AS (
+        SELECT CAST(:mid AS integer), ARRAY[CAST(:mid AS integer)]
+        UNION ALL
+        SELECT gm.member_group_id, down.path || gm.member_group_id
+        FROM down
+        JOIN group_members gm ON gm.group_id = down.id
+        WHERE gm.member_group_id IS NOT NULL
+          AND NOT gm.member_group_id = ANY(down.path)
+    )
+    INSERT INTO group_effective_members (group_id, user_id, path)
+    SELECT up.id, gm.member_user_id, up.path || down.path
+    FROM up
+    JOIN groups g ON g.id = up.id AND g.deleted_at IS NULL
+    CROSS JOIN down
+    JOIN group_members gm ON gm.group_id = down.id AND gm.member_user_id IS NOT NULL
+    WHERE NOT up.path && down.path
+"""
+
+# Group :mid left group :gid: the rows whose path steps from :gid straight to :mid. Paths are
+# simple, so :gid appears in a path at most once.
+_REMOVE_GROUP_EDGE_SQL = """
+    DELETE FROM group_effective_members
+    WHERE path @> ARRAY[CAST(:gid AS integer), CAST(:mid AS integer)]
+      AND path[array_position(path, CAST(:gid AS integer)) + 1] = :mid
+"""
+
+# Group :gid was deleted: every row rooted at it or passing through it
+_REMOVE_GROUP_SQL = """
+    DELETE FROM group_effective_members
+    WHERE path @> ARRAY[CAST(:gid AS integer)]
 """
 
 # Groups reachable from :gid by following member_group edges downwards
@@ -97,7 +165,9 @@ async def lock_membership(session: AsyncSession) -> None:
 
 
 async def recompute_effective_membership(session: AsyncSession) -> None:
-    """Rewrite group_effective_members from group_members. Callers hold the lock."""
+    """Rewrite all of group_effective_members from group_members. Callers hold the lock. Writers
+    do not use this: they update only the paths through the edge they change (see add_member).
+    It stays as the reference the incremental updates are tested against, and as a repair."""
 
     # Pending ORM changes have to be visible to the raw SQL below
     await session.flush()
@@ -157,6 +227,8 @@ async def add_member(
     member_group_id: int | None = None,
     caused_by: int | None = None,
 ) -> GroupMember:
+    """Adds one direct membership row, and the effective rows for the paths through it"""
+
     if (user_id is None) == (member_group_id is None):
         raise HTTPException(status_code=400, detail="Exactly one of user_id or group_id is required")
 
@@ -200,7 +272,10 @@ async def add_member(
         member_group_id=member_group_id,
         caused_by=caused_by,
     )
-    await recompute_effective_membership(session)
+    if user_id is not None:
+        await session.execute(text(_ADD_USER_EDGE_SQL), {"gid": group_id, "uid": user_id})
+    else:
+        await session.execute(text(_ADD_GROUP_EDGE_SQL), {"gid": group_id, "mid": member_group_id})
 
     # Loads member_user / member_group so the row can be returned as GroupMemberGet
     await session.refresh(member)
@@ -216,7 +291,8 @@ async def remove_member(
     member_group_id: int | None = None,
     caused_by: int | None = None,
 ) -> None:
-    """Deletes one direct membership row. Effective membership gained through other paths stays."""
+    """Deletes one direct membership row, and the effective rows for the paths through it.
+    Effective membership gained through other paths stays."""
 
     if (user_id is None) == (member_group_id is None):
         raise HTTPException(status_code=400, detail="Exactly one of user_id or group_id is required")
@@ -244,7 +320,10 @@ async def remove_member(
         member_group_id=member_group_id,
         caused_by=caused_by,
     )
-    await recompute_effective_membership(session)
+    if user_id is not None:
+        await session.execute(text(_REMOVE_USER_EDGE_SQL), {"gid": group_id, "uid": user_id})
+    else:
+        await session.execute(text(_REMOVE_GROUP_EDGE_SQL), {"gid": group_id, "mid": member_group_id})
 
 
 async def set_owner_group(
@@ -519,7 +598,8 @@ async def delete_group(session: AsyncSession, *, group_id: int, actor_id: int | 
                 setattr(row, field, None)
         await session.flush()
 
-    await recompute_effective_membership(session)
+    # Every path that used one of the removed memberships, or started at the group, passes through it
+    await session.execute(text(_REMOVE_GROUP_SQL), {"gid": group_id})
 
 
 UNIX_GID_LOCK_KEY = 0x55534547  # serializes allocations so two groups never pick the same free gid

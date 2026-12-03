@@ -33,8 +33,9 @@ audit_action_enum = postgresql.ENUM(
 
 GROUP_NAME_MAX = 32
 
-# Same statement as userapp.core.services.membership.RECOMPUTE_SQL. Migrations must not import
-# application code, so it is duplicated; if the two diverge the service wins after the first write.
+# Same statement as userapp.core.services.membership.RECOMPUTE_DELETE_SQL / RECOMPUTE_INSERT_SQL. Migrations must not import
+# application code, so it is duplicated. Keep the two identical: writes only update the paths
+# through the edge they change, so a table filled differently here would stay wrong.
 RECOMPUTE_DELETE_SQL = "DELETE FROM group_effective_members"
 RECOMPUTE_INSERT_SQL = """
     WITH RECURSIVE r(root_id, group_id, path) AS (
@@ -379,8 +380,12 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(['group_id'], ['groups.id'], ondelete='CASCADE'),
         sa.ForeignKeyConstraint(['user_id'], ['users.id'], ondelete='CASCADE'),
         sa.PrimaryKeyConstraint('group_id', 'user_id', 'path'),
+        sa.CheckConstraint('cardinality(path) >= 1 AND path[1] = group_id', name='ck_group_effective_members_path_root'),
     )
     op.create_index('ix_group_effective_members_user_id', 'group_effective_members', ['user_id'], unique=False)
+    # services.membership finds the rows through a group (path @> ARRAY[...]) when an edge goes
+    op.create_index('ix_group_effective_members_path', 'group_effective_members', ['path'], unique=False,
+                    postgresql_using='gin')
 
     # ---- projects / users ----
     op.add_column('projects', sa.Column('pi_group_id', sa.Integer(), nullable=True))
