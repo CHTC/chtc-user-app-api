@@ -29,13 +29,16 @@ class PiProjectView(BaseModel):
     phone1: Optional[str] = Field(default=None)
     netid: Optional[str] = Field(default=None)
 
-class JoinedProjectView(BaseModel):
+class JoinedProjectLookupView(BaseModel):
+    """A project member row as a non-staff caller (a PI or project administrator) sees it: of the
+    user, only name, netid and email1"""
+
     id: Optional[int] = Field(default=None)
     project_id: Optional[int] = Field(default=None)
     project_name: Optional[str] = Field(default=None)
     project_display_name: Optional[str] = Field(default=None)
-    project_staff1: Optional["UserGet"] = Field(default=None, validation_alias='staff1_user')
-    project_staff2: Optional["UserGet"] = Field(default=None, validation_alias='staff2_user')
+    project_staff1: Optional["UserLookupGet"] = Field(default=None, validation_alias='staff1_user')
+    project_staff2: Optional["UserLookupGet"] = Field(default=None, validation_alias='staff2_user')
     project_status: Optional[str] = Field(default=None)
     project_last_contact: Optional[datetime] = Field(default=None)
     project_accounting_group: Optional[str] = Field(default=None)
@@ -54,10 +57,16 @@ class JoinedProjectView(BaseModel):
 
     # From the user
     name: str
-    username: Optional[str] = Field(default=None)
-    email1: Optional[EmailStr] = Field(default=None)
-    email2: Optional[EmailStr] = Field(default=None)
     netid: Optional[str] = Field(default=None)
+    email1: Optional[EmailStr] = Field(default=None)
+
+
+class JoinedProjectView(JoinedProjectLookupView):
+    """A project member row as staff see it"""
+
+    # From the user
+    username: Optional[str] = Field(default=None)
+    email2: Optional[EmailStr] = Field(default=None)
     netid_exp_datetime: Optional[datetime] = Field(default=None)
     phone1: Optional[str] = Field(default=None)
     phone2: Optional[str] = Field(default=None)
@@ -117,8 +126,9 @@ class UserApplicationViewFull(UserApplicationView):
     updated_by: Optional["UserGet"] = Field(default=None, validation_alias='updated_by_user')
     pi_user: Optional["UserGet"] = Field(default=None, validation_alias='pi_user')
 
-class GroupMembersView(BaseModel):
-    """A user with access through a known group, and how: direct, or the group paths that grant it"""
+class GroupMembersLookupView(BaseModel):
+    """A user with access through a known group, and how: direct, or the group paths that grant it.
+    What a non-staff caller (a group owner or PI) sees: of the user, only name, netid and email1."""
 
     group_id: int
     user_id: int
@@ -130,8 +140,13 @@ class GroupMembersView(BaseModel):
     # From User table
     name: str
     netid: Optional[str] = Field(default=None)
-    username: Optional[str] = Field(default=None)
     email1: Optional[str] = Field(default=None)
+
+
+class GroupMembersView(GroupMembersLookupView):
+    """The same row as staff see it"""
+
+    username: Optional[str] = Field(default=None)
     is_admin: Optional[bool] = Field(default=None)
     active: Optional[bool] = Field(default=None)
     unix_uid: Optional[int] = Field(default=None)

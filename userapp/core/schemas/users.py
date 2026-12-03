@@ -96,16 +96,16 @@ class UserGetFull(UserGet):
 
 
 class UserLookupGet(BaseModel):
-    """What GET /users shows a PI or group owner: enough to pick a user to add, nothing personal"""
+    """All a non-staff caller sees of another user: GET /users for a PI or group owner, member
+    lists, audit log entries and a project's staff. Name, netid and email1, plus the id the
+    routes address users by."""
 
     model_config = ConfigDict(extra='ignore')
 
     id: int
     name: str
-    username: Optional[str] = Field(default=None)
     netid: Optional[str] = Field(default=None)
     email1: Optional[EmailStr] = Field(default=None)
-    active: Optional[bool] = Field(default=None)
 
 
 class MeGet(UserGetFull):

@@ -19,14 +19,14 @@ from userapp.core.models.views import (
 from userapp.core.schemas.general import JoinedProjectView, GroupMembersView
 from userapp.core.schemas.user_group import ManagedUserGroupPut
 from userapp.core.schemas.user_project import ManagedUserProjectPut
-from userapp.core.schemas.users import UserGet
+from userapp.core.schemas.users import UserLookupGet
 from userapp.core.services import audit, membership
 from userapp.api.routes._util import set_primary_project
 from userapp.api.routes.security import check_is_admin, get_user_from_cookie
 from userapp.db import session_generator
 
 # Rebuild schemas that contain forward references once at import time.
-JoinedProjectView.model_rebuild(_types_namespace={"UserGet": UserGet})
+JoinedProjectView.model_rebuild(_types_namespace={"UserLookupGet": UserLookupGet})
 
 
 async def _sync_direct_users(session, group: Group, manager: EntityManagerEnum, desired: set[int], actor_id: int | None) -> None:

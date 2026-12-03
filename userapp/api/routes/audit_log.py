@@ -6,11 +6,11 @@ from userapp.api.util import get_one_endpoint, list_select_stmt
 from userapp.core.models.enum import AuditActionEnum
 from userapp.core.models.tables import AuditLog, Group, User
 from userapp.core.schemas.audit_log import AuditLogGet
-from userapp.core.schemas.users import UserGet
+from userapp.core.schemas.users import UserLookupGet
 from userapp.db import session_generator
 from userapp.query_parser import get_filter_query_params
 
-AuditLogGet.model_rebuild(_types_namespace={'UserGet': UserGet})
+AuditLogGet.model_rebuild(_types_namespace={'UserLookupGet': UserLookupGet})
 
 # Read-only on purpose: the log is append-only, so there is no POST, PUT or DELETE here
 router = APIRouter(

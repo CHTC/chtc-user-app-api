@@ -5,11 +5,11 @@ from sqlalchemy import select
 from userapp.core.models.enum import AuditActionEnum
 from userapp.core.models.tables import Group as GroupTable, GroupMember
 from userapp.core.models.views import GroupMembersView
-from userapp.core.schemas.general import GroupMembersView as GroupMembersViewSchema
+from userapp.core.schemas.general import GroupMembersView as GroupMembersViewSchema, GroupMembersLookupView
 from userapp.core.schemas.groups import GroupGet, GroupPost, GroupPatch, GroupMemberGet, GroupMemberPost, \
     GroupMemberOfGet
 from userapp.core.schemas.group_access import GroupAccessGet
-from userapp.core.schemas.users import UserGet
+from userapp.core.schemas.users import UserLookupGet
 from userapp.core.services import audit, membership
 from userapp.core.services.access import group_access
 from userapp.db import session_generator
@@ -17,8 +17,9 @@ from userapp.query_parser import get_filter_query_params
 from userapp.api.routes.security import check_is_admin, check_can_administer_group, \
     check_can_view_group, get_user_from_cookie, is_admin
 from userapp.api.util import list_select_stmt, get_one_endpoint
+from userapp.api.routes._util import check_filter_columns
 
-GroupMemberGet.model_rebuild(_types_namespace={'UserGet': UserGet})
+GroupMemberGet.model_rebuild(_types_namespace={'UserLookupGet': UserLookupGet})
 
 
 router = APIRouter(
@@ -162,16 +163,23 @@ async def get_group_members(
     page_size: int = 100,
     filter_query_params=Depends(get_filter_query_params),
     session=Depends(session_generator),
-) -> list[GroupMembersViewSchema]:
-    """Every user with access through the group, and how (direct, or the group paths that grant it)"""
+    is_admin=Depends(is_admin),
+) -> list[GroupMembersViewSchema] | list[GroupMembersLookupView]:
+    """Every user with access through the group, and how (direct, or the group paths that grant it).
+    Non-staff (owners) see only each user's name, netid and email1, and filter on what they see."""
 
+    if not is_admin:
+        check_filter_columns(filter_query_params, set(GroupMembersLookupView.model_fields))
     await get_one_endpoint(session, GroupTable, group_id)
 
     select_stmt = select(GroupMembersView).where(GroupMembersView.group_id == group_id)
-    return await list_select_stmt(
+    rows = await list_select_stmt(
         session, select_stmt, GroupMembersView, response, filter_query_params, page, page_size,
         default_order_by=[GroupMembersView.user_id],
     )
+    if is_admin:
+        return rows
+    return [GroupMembersLookupView.model_validate(row) for row in rows]
 
 
 @router.get("/{group_id}/direct_members", dependencies=[Depends(check_can_view_group)])

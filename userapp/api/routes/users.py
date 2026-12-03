@@ -1,5 +1,3 @@
-import re
-
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload, joinedload
@@ -22,11 +20,11 @@ from userapp.core.models.views import JoinedProjectView as JoinedProjectViewTabl
 from userapp.core.models.tables import User as UserTable, Project as ProjectTable, Note as NoteTable
 from userapp.core.services import membership
 from userapp.api.load_options import user_load_options
-from userapp.api.routes._util import _patch_user_submit_nodes
+from userapp.api.routes._util import _patch_user_submit_nodes, check_filter_columns
 
 # Rebuild field for those that would cause circular imports
 NoteGet.model_rebuild(_types_namespace={'UserGet': UserGet})
-JoinedProjectViewSchema.model_rebuild(_types_namespace={'UserGet': UserGet})
+JoinedProjectViewSchema.model_rebuild(_types_namespace={'UserLookupGet': UserLookupGet})
 UserGroupsViewSchema.model_rebuild(_types_namespace={'UserGet': UserGet})
 
 
@@ -46,18 +44,6 @@ router = APIRouter(
 _LOOKUP_COLUMNS = set(UserLookupGet.model_fields)
 
 
-def _check_lookup_filters(filter_query_params: list[tuple[str, str]]) -> None:
-    """Non-staff may filter only on the columns they can see; otherwise `phone1=like.608*`
-    would reveal what the response hides"""
-
-    for key, value in filter_query_params:
-        # or=(name.ilike.x,netid.ilike.x): the column is what precedes the first dot of each term
-        names = re.findall(r'(?:^|[(,])\s*(?:not\.)?(\w+)\.', value) if key in ("or", "and") else [key]
-        for name in names:
-            if name not in _LOOKUP_COLUMNS:
-                raise HTTPException(status_code=400, detail=f"Filtering users on {name} is for staff")
-
-
 @router.get("")
 async def get_users(
     response: Response,
@@ -69,7 +55,7 @@ async def get_users(
     is_group_administrator=Depends(is_group_administrator_of_any),
 ) -> list[UserGetFull] | list[UserLookupGet]:
     """Staff get every user in full. A PI or group owner gets every user too, but only the fields
-    needed to pick one to add to a group (id, name, username, netid, email1, active) and may filter
+    needed to pick one to add to a group (id, name, netid, email1) and may filter
     on those only. Everyone else is refused."""
 
     if is_admin:
@@ -77,7 +63,7 @@ async def get_users(
     if not is_group_administrator:
         raise HTTPException(status_code=403, detail="User is not an admin")
 
-    _check_lookup_filters(filter_query_params)
+    check_filter_columns(filter_query_params, _LOOKUP_COLUMNS)
     rows = await list_endpoint(session, UserTable, response, filter_query_params, page, page_size)
     return [UserLookupGet.model_validate(row) for row in rows]
 

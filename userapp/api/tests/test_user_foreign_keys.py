@@ -15,6 +15,14 @@ def _assert_user(obj, expected_user, label):
     assert obj["is_admin"] == expected_user["is_admin"], f"{label} is_admin does not match"
 
 
+def _assert_lookup_user(obj, expected_user, label):
+    """A project's staff are shown with the lookup fields only, to staff and PIs alike"""
+    assert obj is not None, f"{label} should not be null"
+    assert set(obj) == {"id", "name", "netid", "email1"}, f"{label} should carry the lookup fields only"
+    for field in ("id", "name", "netid", "email1"):
+        assert obj[field] == expected_user[field], f"{label} {field} does not match"
+
+
 class TestUserForeignKeys:
 
     def test_note_author_format(self, admin_client, filled_out_project, admin_user):
@@ -64,8 +72,8 @@ class TestUserForeignKeys:
         )
 
         project_data = get_response.json()
-        _assert_user(project_data["staff1"], staff1, "project.staff1")
-        _assert_user(project_data["staff2"], staff2, "project.staff2")
+        _assert_lookup_user(project_data["staff1"], staff1, "project.staff1")
+        _assert_lookup_user(project_data["staff2"], staff2, "project.staff2")
 
     def test_update_note_author_format(self, admin_client, filled_out_project, admin_user):
         """Updating a note returns an author field with a proper UserGet object"""
@@ -126,5 +134,5 @@ class TestUserForeignKeys:
         )
 
         updated_project = update_response.json()
-        _assert_user(updated_project["staff1"], new_staff1, "project.staff1")
-        _assert_user(updated_project["staff2"], new_staff2, "project.staff2")
+        _assert_lookup_user(updated_project["staff1"], new_staff1, "project.staff1")
+        _assert_lookup_user(updated_project["staff2"], new_staff2, "project.staff2")

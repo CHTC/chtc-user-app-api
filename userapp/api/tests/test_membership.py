@@ -443,6 +443,53 @@ class TestOwnersAdministerGroups:
         assert administered.status_code == 200
         assert [g['id'] for g in administered.json()] == [owned['base']['id']]
 
+    LOOKUP_FIELDS = {"id", "name", "netid", "email1"}
+
+    def test_user_lookup_for_an_owner(self, owned, people, client_as):
+        """An owner looks users up to add them, but sees and filters on the lookup fields only"""
+        client = client_as(owned['owner'])
+        target = people[2]
+
+        response = client.get("/users", params={"id": f"eq.{target['id']}"})
+        assert response.status_code == 200, response.text
+        [row] = response.json()
+        assert set(row) == self.LOOKUP_FIELDS
+        assert row['id'] == target['id']
+
+        assert client.get("/users", params={"netid": f"eq.{target['netid']}"}).status_code == 200
+        # Hidden columns cannot be probed through filters, directly or inside or=(...)
+        assert client.get("/users", params={"phone1": "like.555*"}).status_code == 400
+        assert client.get("/users", params={"or": "(name.eq.x,phone1.like.555*)"}).status_code == 400
+        assert client.get("/users", params={"or": "(name.eq.x,not.email2.is.null)"}).status_code == 400
+
+    def test_user_lookup_refused_to_non_administrators(self, owned, client_as):
+        assert client_as(owned['stranger']).get("/users").status_code == 403
+
+    def test_owner_sees_lookup_fields_only_in_members_and_log(self, owned, people, client_as):
+        """Adding a member or reading the group's log shows an owner no more of a user than GET /users does"""
+        client = client_as(owned['owner'])
+        base_id = owned['base']['id']
+
+        added = client.post(f"/groups/{base_id}/members", json={"user_id": people[2]['id']})
+        assert added.status_code == 201, added.text
+        assert set(added.json()['member_user']) == self.LOOKUP_FIELDS
+
+        [direct] = client.get(f"/groups/{base_id}/direct_members").json()
+        assert set(direct['member_user']) == self.LOOKUP_FIELDS
+
+        log = client.get(f"/groups/{base_id}/audit_log")
+        assert log.status_code == 200, log.text
+        [entry] = [e for e in log.json() if e['action'] == 'member_added']
+        assert set(entry['member_user']) == self.LOOKUP_FIELDS
+        assert set(entry['actor']) == self.LOOKUP_FIELDS
+
+        members = client.get(f"/groups/{base_id}/members")
+        assert members.status_code == 200, members.text
+        [row] = members.json()
+        assert set(row) == {"group_id", "user_id", "direct", "paths", "path_names", "name", "netid", "email1"}
+        assert client.get(f"/groups/{base_id}/members", params={"unix_uid": "gt.0"}).status_code == 400
+        assert client.get(f"/groups/{base_id}/members", params={"or": "(name.eq.x,is_admin.is.true)"}).status_code == 400
+
     def test_removed_owner_loses_access(self, existing_admin_client, owned, client_as):
         client = client_as(owned['owner'])
         assert client.get(f"/groups/{owned['base']['id']}").status_code == 200

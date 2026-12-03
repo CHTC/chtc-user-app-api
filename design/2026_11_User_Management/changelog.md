@@ -71,6 +71,7 @@
 - Bulk ORM `UPDATE`/`DELETE` statements on tracked tables are refused, and the routes that used them now change rows through the session ([details](#bulk-writes-are-refused-so-nothing-skips-the-log)) [audit, api, projects, addition, autonomous]
 - Rows the database removes or changes by itself through foreign key cascades are not logged ([details](#database-cascades-are-not-logged)) [audit, schema, omission, autonomous]
 - Effective membership is updated per edge (only the paths through the added or removed membership) instead of rewritten in full on every write ([details](#effective-membership-is-updated-per-edge)) [schema, membership, performance, deviation, hil]
+- Non-staff see only `name`, `netid` and `email1` (plus `id`) of other users, in every response and filter ([details](#non-staff-see-only-name-netid-and-email1-of-other-users)) [api, users, groups, projects, security, deviation, hil]
 
 # Detailed
 
@@ -950,7 +951,7 @@
 
 **Design says:** The "Access management UI" section has PIs and managers adding members to their groups; the "Permissions" section gives non-staff access only to the groups they administer and says nothing about listing users. The earlier entry on group permissions made `GET /users` staff-only and `GET /groups` return only the groups a non-staff user administers, which left their "Add user" picker empty and their "Add group" picker limited to their own groups.
 
-**What was done:** A caller is a *group administrator* when staff or an effective member of some live group's owner group (`membership.administers_any_group`; PIs qualify because the pi group owns the managers group). `GET /users`: staff get the full record as before; a group administrator gets every user but only `id`, `name`, `username`, `netid`, `email1`, `active` (`UserLookupGet`) and may filter only on those columns (anything else, including inside `or=(...)`, is a 400, so hidden fields cannot be probed through filters); everyone else is still 403. `GET /groups`: a group administrator gets every live group, or only the groups they administer with `administered=true`; a user who administers nothing still gets an empty list; `include_deleted` stays staff-only. UI: the pickers are unchanged (they already read `/users` and `/groups`); the Groups page for a non-staff user now shows the groups they are in (`UserGroupTable` on `/users/{me}/groups`) with a link into the ones they administer, read from `/groups?administered=true`. Tests in `test_user_directory.py`.
+**What was done:** A caller is a *group administrator* when staff or an effective member of some live group's owner group (`membership.administers_any_group`; PIs qualify because the pi group owns the managers group). `GET /users`: staff get the full record as before; a group administrator gets every user but only `id`, `name`, `username`, `netid`, `email1`, `active` (`UserLookupGet`; narrowed later, see [Non-staff see only name, netid and email1 of other users](#non-staff-see-only-name-netid-and-email1-of-other-users)) and may filter only on those columns (anything else, including inside `or=(...)`, is a 400, so hidden fields cannot be probed through filters); everyone else is still 403. `GET /groups`: a group administrator gets every live group, or only the groups they administer with `administered=true`; a user who administers nothing still gets an empty list; `include_deleted` stays staff-only. UI: the pickers are unchanged (they already read `/users` and `/groups`); the Groups page for a non-staff user now shows the groups they are in (`UserGroupTable` on `/users/{me}/groups`) with a link into the ones they administer, read from `/groups?administered=true`. Tests in `test_membership.py` (`TestOwnersAdministerGroups`).
 
 **Decided by:** HIL (user), 2026-11-06: "update the api to allow PIs to see all users and groups? For the Group table for PI's we should just show the groups they are in but when they go to add users and groups to groups they manage they should see them all as options." Claude's own choices, the user informed in chat: "PI" read as "administers at least one group" (covers group owners too, which the same pickers serve), the cut-down user record and the filter whitelist, `administered=true` as the switch for the table's links.
 
@@ -1097,3 +1098,23 @@ The migration now creates the GIN index on `path` and the `path[1] = group_id` c
 **Impact:** Membership writes cost in proportion to the paths through the changed edge, not the table size. Anything that writes `group_members` outside `services.membership` would now leave the table stale; the module is still the only writer.
 
 **Tags:** [schema, membership, performance, deviation, hil]
+
+## Non-staff see only name, netid and email1 of other users
+
+**Design says:** Silent on which user fields PIs, managers and group owners may read.
+
+**What was done:** `UserLookupGet` is cut to `id`, `name`, `netid`, `email1` and is what non-staff get wherever another user appears:
+- `GET /users` for a group administrator.
+- `GET /groups/{id}/members` and `GET /projects/{id}/pis` (`GroupMembersLookupView`).
+- `GET /projects/{id}/users` (`JoinedProjectLookupView`). Project fields are unchanged; the user's phones, `email2`, `username`, `unix_uid`, `is_admin`, `active`, `position` and `last_note_ticket` are dropped.
+Non-staff may filter and order only on the columns their response shows (`routes._util.check_filter_columns`, also inside `or=(...)`); anything else is a 400. Staff get the full rows.
+
+Nested users that carried the full record are `UserLookupGet` for every caller, staff included: `member_user` in group member rows, `actor` and `member_user` in the audit log, and a project's `staff1`/`staff2`. The UI reads only `id`, `name`, `netid` and `email1` from them.
+
+**Decided by:** HIL (user), 2026-12-03, after review found a PI or manager could add any user and read their phone numbers from the member list: "non-admins should only be able to see name, netid, and email1". Claude's own choices, the user informed in chat: keeping `id` (routes and links address users by it), and narrowing the nested records for staff too rather than branching by role.
+
+**Why:** Adding someone to a group must not be a way to read what the lookup hides.
+
+**Impact:** API change for non-staff callers of the three member lists, and for everyone reading nested users in member rows, audit entries and project staff. Not changed: a user's own records (`/me`, `/users/{me}`), which still include notes about the user and the note's other users in full; that predates this branch.
+
+**Tags:** [api, users, groups, projects, security, deviation, hil]
