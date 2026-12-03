@@ -9,7 +9,7 @@
 - Effective membership is materialized one row per (group, user, path) and fully recomputed under an advisory lock on every membership write ([details](#materialize-effective-membership-per-path)) [schema, membership, performance, addition, autonomous]
 - `audit_log.group_id` is nullable and every entry names the row it is about in `entity` (table name) and `entity_id` columns ([details](#audit-log-targets-outside-groups)) [schema, audit, clarification, hil]
 - Audit log append-only-ness is enforced by the application (no update/delete routes), not by a database trigger ([details](#append-only-audit-log-enforced-in-app)) [audit, clarification, autonomous]
-- The design contradicts itself on who edits a group description; owners and staff can ([details](#group-description-edit-permission)) [permissions, groups, design-issue, hil]
+- The design contradicts itself on who edits a group description; only staff can ([details](#group-description-edit-permission)) [permissions, groups, design-issue, hil]
 - Membership routes move from `/groups/{id}/users` to a `/groups/{id}/members` family that handles user and group members ([details](#replace-groupsidusers-routes-with-members-routes)) [api, groups, clarification, hil]
 - Auto-created administrator groups are named from the base group with `_owners`/`_managers` (projects: `_pi`/`_managers`), truncated to 32 chars and de-duplicated with a numeric suffix ([details](#naming-of-auto-created-administrator-groups)) [groups, naming, addition, autonomous]
 - The data migration maps every existing project and membership automatically; the "by hand" mappings the design mentions are not done ([details](#automatic-data-migration)) [migration, clarification, hil]

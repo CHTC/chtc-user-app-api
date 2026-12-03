@@ -49,7 +49,7 @@ class GroupPost(BaseModel):
 
 
 class GroupPatch(BaseModel):
-    """Body of PUT /groups/{id}. Only fields that are sent change; owners may only send description."""
+    """Body of PUT /groups/{id}. Only fields that are sent change. Staff only, description included."""
 
     name: Annotated[Optional[str], AfterValidator(group_name_validator)] = Field(default=None)
     unix_gid: Optional[int] = Field(default=None)

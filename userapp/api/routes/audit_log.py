@@ -23,8 +23,8 @@ router = APIRouter(
     }
 )
 
-# Routes that hang off another prefix (for example /groups/{group_id}/...) go on this router, so
-# groups.py and routes/__init__.py stay untouched by wave 2
+# Routes that hang off another prefix (/groups/{group_id}/audit_log, /users/{user_id}/audit_log) go
+# on this router, so the audit log's routes stay in one module
 extra_router = APIRouter(
     responses={
         404: {

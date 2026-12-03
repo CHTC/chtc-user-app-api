@@ -282,11 +282,6 @@ async def is_group_administrator_of_any(session=Depends(session_generator), is_a
     return user_token is not None and await administers_any_group(session, user_token.user_id)
 
 
-async def check_is_group_administrator_of_any(allowed=Depends(is_group_administrator_of_any)) -> None:
-    if not allowed:
-        raise HTTPException(status_code=403, detail="User does not administer any group")
-
-
 async def _get_project_or_404(session, project_id: int) -> Project:
     project = await session.get(Project, project_id)
     if project is None:
