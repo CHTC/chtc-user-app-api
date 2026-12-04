@@ -2,13 +2,20 @@
 """
 Set user netids from a CSV through the API.
 
-The CSV needs a `user_id` column and a `user_netid` column. Rows whose
-`user_netid` is empty or the literal 'null' (any case) are skipped.
+Meant for PIs who do not have a netid yet. The CSV needs a `user_id` column
+and a `user_netid` column. Rows whose `user_netid` is blank are ignored.
+Blank means missing, empty, whitespace, or 'null' / 'none' in any case.
 
-A row is only applied when the user exists and has no netid yet; a user who
-already has a different netid is reported and skipped. Rows that repeat a
-user_id or netid within the CSV are skipped. A netid that already belongs to
-another user is rejected by the API, and the error is reported.
+Every row is checked before anything is written. The run stops without
+changing anything if any of these turn up:
+  - a user already has a different netid (pass --overwrite to replace it)
+  - a user_id that does not exist, or a user that cannot be read
+  - a user_id or netid that appears more than once in the CSV
+Users who already have the same netid (ignoring case and surrounding
+whitespace) are left alone.
+
+A netid that already belongs to a user outside the CSV is rejected by the API
+on write. Writing stops at the first failure and reports what was already set.
 
 Auth is an API token (`<id>.<secret>`) in USERAPP_API_TOKEN with permissions
 for GET /users/{user_id} and PATCH /users/{user_id}.
@@ -23,6 +30,7 @@ from __future__ import annotations
 import argparse
 import csv
 import os
+import sys
 from collections import Counter
 
 import httpx
@@ -30,6 +38,16 @@ import httpx
 
 USER_ID_COLUMN = "user_id"
 NETID_COLUMN = "user_netid"
+BLANK_NETIDS = {"", "null", "none"}
+
+
+def is_blank(netid: str | None) -> bool:
+    """True for a missing, empty, whitespace-only, 'null' or 'none' netid."""
+    return netid is None or netid.strip().lower() in BLANK_NETIDS
+
+
+def same_netid(a: str, b: str) -> bool:
+    return a.strip().lower() == b.strip().lower()
 
 
 def read_rows(path: str) -> list[tuple[int, str]]:
@@ -44,7 +62,7 @@ def read_rows(path: str) -> list[tuple[int, str]]:
         rows = []
         for line_no, row in enumerate(reader, start=2):
             netid = (row[NETID_COLUMN] or "").strip()
-            if not netid or netid.lower() == "null":
+            if is_blank(netid):
                 continue
             raw_id = (row[USER_ID_COLUMN] or "").strip()
             try:
@@ -63,45 +81,45 @@ def _error(response: httpx.Response) -> str:
     return f"HTTP {response.status_code}: {detail}"
 
 
-def run(client: httpx.Client, rows: list[tuple[int, str]], apply: bool) -> tuple[int, int]:
-    """Apply (or preview) each row. Returns (updated, skipped) counts."""
+def plan(client: httpx.Client, rows: list[tuple[int, str]]):
+    """
+    Read every user in the CSV without writing anything.
+
+    Returns (changes, unchanged, overwrites, errors): changes and overwrites are
+    (user_id, current_netid, new_netid) to write, unchanged are user_ids that
+    already have the netid, and errors are reasons the run cannot go ahead.
+    """
     id_counts = Counter(user_id for user_id, _ in rows)
-    netid_counts = Counter(netid for _, netid in rows)
-    updated = skipped = 0
+    netid_counts = Counter(netid.lower() for _, netid in rows)
+    changes, unchanged, overwrites, errors = [], [], [], []
 
     for user_id, netid in rows:
         if id_counts[user_id] > 1:
-            reason = f"appears {id_counts[user_id]} times in the CSV"
-        elif netid_counts[netid] > 1:
-            reason = f"netid {netid!r} appears {netid_counts[netid]} times in the CSV"
+            errors.append(f"user {user_id}: appears {id_counts[user_id]} times in the CSV")
+            continue
+        if netid_counts[netid.lower()] > 1:
+            errors.append(f"user {user_id}: netid {netid!r} appears {netid_counts[netid.lower()]} times in the CSV")
+            continue
+
+        response = client.get(f"/users/{user_id}")
+        if response.status_code in (401, 403):
+            raise SystemExit(f"Token rejected ({_error(response)}); check USERAPP_API_TOKEN and its permissions")
+        if response.status_code == 404:
+            errors.append(f"user {user_id}: no such user")
+            continue
+        if response.status_code != 200:
+            errors.append(f"user {user_id}: could not read user, {_error(response)}")
+            continue
+
+        current = response.json().get("netid")
+        if is_blank(current):
+            changes.append((user_id, current, netid))
+        elif same_netid(current, netid):
+            unchanged.append(user_id)
         else:
-            response = client.get(f"/users/{user_id}")
-            if response.status_code in (401, 403):
-                raise SystemExit(f"Token rejected ({_error(response)}); check USERAPP_API_TOKEN and its permissions")
-            if response.status_code == 404:
-                reason = "no such user"
-            elif response.status_code != 200:
-                reason = f"could not read user, {_error(response)}"
-            elif (current := response.json().get("netid")) == netid:
-                reason = f"already has netid {netid!r}"
-            elif current is not None:
-                reason = f"already has a different netid {current!r}, not overwriting with {netid!r}"
-            elif not apply:
-                print(f"would set user {user_id} netid = {netid!r}")
-                updated += 1
-                continue
-            else:
-                response = client.patch(f"/users/{user_id}", json={"netid": netid})
-                if response.status_code == 200:
-                    print(f"set user {user_id} netid = {netid!r}")
-                    updated += 1
-                    continue
-                reason = f"failed to set netid {netid!r}, {_error(response)}"
+            overwrites.append((user_id, current, netid))
 
-        print(f"skip user {user_id}: {reason}")
-        skipped += 1
-
-    return updated, skipped
+    return changes, unchanged, overwrites, errors
 
 
 def main() -> None:
@@ -109,6 +127,7 @@ def main() -> None:
     parser.add_argument("csv_path", help="CSV with user_id and user_netid columns")
     parser.add_argument("--api-url", required=True, help="API base URL, e.g. https://<host>/api")
     parser.add_argument("--apply", action="store_true", help="Write the changes (default is a dry run)")
+    parser.add_argument("--overwrite", action="store_true", help="Replace netids that users already have")
     args = parser.parse_args()
 
     token = os.environ.get("USERAPP_API_TOKEN")
@@ -122,12 +141,44 @@ def main() -> None:
 
     headers = {"Authorization": f"Bearer {token}"}
     with httpx.Client(base_url=args.api_url.rstrip("/"), headers=headers, timeout=30) as client:
-        updated, skipped = run(client, rows, args.apply)
+        changes, unchanged, overwrites, errors = plan(client, rows)
 
-    verb = "Updated" if args.apply else "Would update"
-    print(f"\n{verb} {updated} user(s); skipped {skipped} row(s).")
-    if not args.apply:
-        print("Dry run: re-run with --apply to write.")
+        if errors:
+            print("ERROR: these rows have problems:", file=sys.stderr)
+            for reason in errors:
+                print(f"  {reason}", file=sys.stderr)
+            raise SystemExit("Nothing was changed. Fix the CSV and re-run.")
+
+        if overwrites and not args.overwrite:
+            print(f"ERROR: {len(overwrites)} user(s) already have a different netid:", file=sys.stderr)
+            for user_id, current, netid in overwrites:
+                print(f"  user {user_id}: has {current!r}, CSV says {netid!r}", file=sys.stderr)
+            raise SystemExit("Nothing was changed. This script is meant for users without a netid; "
+                             "pass --overwrite to replace these.")
+
+        for user_id in unchanged:
+            print(f"user {user_id}: already has this netid, leaving it")
+
+        to_write = changes + overwrites
+
+        def describe(user_id: int, current: str | None, netid: str) -> str:
+            old = f" (replacing {current!r})" if not is_blank(current) else ""
+            return f"user {user_id} netid = {netid!r}{old}"
+
+        if not args.apply:
+            for change in to_write:
+                print(f"would set {describe(*change)}")
+            print(f"\nWould update {len(to_write)} user(s). Dry run: re-run with --apply to write.")
+            return
+
+        for written, (user_id, current, netid) in enumerate(to_write):
+            response = client.patch(f"/users/{user_id}", json={"netid": netid})
+            if response.status_code != 200:
+                raise SystemExit(f"ERROR: failed to set user {user_id} netid = {netid!r} ({_error(response)})\n"
+                                 f"Stopped after updating {written} of {len(to_write)} user(s).")
+            print(f"set {describe(user_id, current, netid)}")
+
+    print(f"\nUpdated {len(to_write)} user(s).")
 
 
 if __name__ == "__main__":
