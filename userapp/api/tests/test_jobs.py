@@ -916,6 +916,22 @@ class TestHistoryFolding:
         assert alice["jobs"] == 12
         assert day["dropped"] == 0, "the user is still all there"
 
+    def test_a_quoted_owner_comes_back_as_the_bare_netid(self, monkeypatch):
+        # htcondordb can return the group key as a ClassAd string literal.
+        main = [
+            ('"lin567"', 12, 0, 0, 0, 0, 3600, 50, 40, 5, 2048 * 1024, 10, 8),
+            ('""', 7, 0, 0, 0, 0, None, None, None, None, None, None, None),
+        ]
+        self._fake_db(monkeypatch, self._user_day_answer(main, [('"lin567"', 4096)], [("lin567", 20)]))
+
+        day = asyncio.run(_util.fetch_user_day(date(2026, 8, 28)))
+
+        assert list(day["owners"]) == ["lin567"]
+        lin = day["owners"]["lin567"]
+        assert lin["memoryRequested"] == 4096, "quoted and bare keys still line up"
+        assert lin["diskRequested"] == 20
+        assert day["dropped"] == 7, "an empty Owner is a merged row, not a user"
+
     def test_live_jobs_already_in_history_are_dropped(self, monkeypatch):
         live = [
             (9, 0, 100, 2, 90, 90, "batch"),

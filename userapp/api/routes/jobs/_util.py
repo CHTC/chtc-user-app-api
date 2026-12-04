@@ -1747,6 +1747,21 @@ def _merge_totals(running: dict[str, float], day: dict[str, float]) -> None:
         running[name] += day[name]
 
 
+def _owner_name(value: Any) -> Optional[str]:
+    """An Owner as read back from a GROUP BY, as the bare netid.
+
+    htcondordb can hand the group key back as a ClassAd string literal, quotes
+    and all (`"lin567"` rather than `lin567`), so they are stripped here. None
+    and an empty name both mean the row had no Owner (see fetch_user_day).
+    """
+    if value is None:
+        return None
+    name = str(value).strip()
+    if len(name) >= 2 and name[0] == name[-1] == '"':
+        name = name[1:-1].strip()
+    return name or None
+
+
 async def fetch_user_day(day: date) -> dict:
     """One day's per-user totals, keyed by owner.
 
@@ -1768,6 +1783,7 @@ async def fetch_user_day(day: date) -> dict:
     owners: dict[str, dict[str, float]] = {}
     dropped = 0
     for owner, jobs, *values in rows:
+        owner = _owner_name(owner)
         if owner is None:
             dropped += jobs or 0
             continue
@@ -1776,10 +1792,14 @@ async def fetch_user_day(day: date) -> dict:
         for name, value in zip(_USER_DAY_FIELDS, values):
             totals[name] = _as_seconds(value) or 0
         totals["memoryUsed"] /= KIB_PER_MB
-        owners[str(owner)] = totals
+        owners[owner] = totals
 
     for (requested, (used, _)), result in zip(_USER_DAY_REQUESTS.items(), request_rows):
-        sums = {str(owner): _as_seconds(total) or 0 for owner, total in result if owner is not None}
+        sums = {
+            name: _as_seconds(total) or 0
+            for name, total in ((_owner_name(owner), total) for owner, total in result)
+            if name is not None
+        }
         unknown = []
         for owner, totals in owners.items():
             if owner in sums:
