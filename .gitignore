@@ -3,3 +3,4 @@ __pycache__/
 .venv
 .idea
 transition/local_dev_mysql/chtc_db.sql
+.DS_Store
