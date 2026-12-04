@@ -18,6 +18,7 @@ from starlette.responses import JSONResponse
 
 from userapp.api.routes import all_routers
 from userapp.api.util import user_visible_db_message
+from userapp.htcondor_token import install_htcondor_token
 from userapp.db import (
     connect_engine,
     dispose_engine
@@ -88,6 +89,9 @@ async def setup_engine(a: FastAPI):
         await dispose_engine(engine)
 
 def create_app() -> FastAPI:
+
+    # Before any route can query htcondordb, which reads its token from disk.
+    install_htcondor_token()
 
     # The API is served behind a path prefix (e.g. /api) that it does not know, so the
     # docs and the OpenAPI server use relative URLs to stay under whatever prefix that is.

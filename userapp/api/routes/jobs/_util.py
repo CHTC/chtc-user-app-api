@@ -100,7 +100,8 @@ logger = logging.getLogger(__name__)
 # carries: the daemon's TLS certificate is checked against the host in this
 # address, and it names only the hostname. The sock name is fixed on ap2001; on
 # other APs it is generated and changes on restart. Authentication is whatever
-# CONDOR_CONFIG provides -- an IDTOKEN signed by ap2001 in its token directory.
+# CONDOR_CONFIG provides -- an IDTOKEN signed by ap2001 in its token directory,
+# which HTCONDOR_TOKEN fills at startup (userapp/htcondor_token.py).
 HTCONDORDB_ADDRESS = os.environ.get(
     "HTCONDORDB_ADDRESS", "<ap2001.chtc.wisc.edu:9618?sock=htcondordb>"
 )
