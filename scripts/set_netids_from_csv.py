@@ -49,10 +49,6 @@ def is_blank(netid: str | None) -> bool:
     return netid is None or netid.strip().lower() in BLANK_NETIDS
 
 
-def same_netid(a: str, b: str) -> bool:
-    return a.strip().lower() == b.strip().lower()
-
-
 def read_rows(path: str) -> list[tuple[int, str]]:
     """Return (user_id, netid) pairs for rows that carry a netid."""
     with open(path, newline="", encoding="utf-8-sig") as f:
@@ -117,7 +113,7 @@ def plan(client: httpx.Client, rows: list[tuple[int, str]]):
         current = response.json().get("netid")
         if is_blank(current):
             changes.append((user_id, current, netid))
-        elif same_netid(current, netid):
+        elif current.strip().lower() == netid.lower():
             unchanged.append(user_id)
         else:
             overwrites.append((user_id, current, netid))
@@ -167,25 +163,19 @@ def main() -> None:
             print(f"user {user_id}: already has this netid, leaving it")
 
         to_write = changes + overwrites
-
-        def describe(user_id: int, current: str | None, netid: str) -> str:
-            old = f" (replacing {current!r})" if not is_blank(current) else ""
-            return f"user {user_id} netid = {netid!r}{old}"
-
-        if not args.apply:
-            for change in to_write:
-                print(f"would set {describe(*change)}")
-            print(f"\nWould update {len(to_write)} user(s). Dry run: re-run with --apply to write.")
-            return
-
         for written, (user_id, current, netid) in enumerate(to_write):
-            response = client.patch(f"/users/{user_id}", json={"netid": netid})
-            if response.status_code != 200:
-                raise SystemExit(f"ERROR: failed to set user {user_id} netid = {netid!r} ({_error(response)})\n"
-                                 f"Stopped after updating {written} of {len(to_write)} user(s).")
-            print(f"set {describe(user_id, current, netid)}")
+            if args.apply:
+                response = client.patch(f"/users/{user_id}", json={"netid": netid})
+                if response.status_code != 200:
+                    raise SystemExit(f"ERROR: failed to set user {user_id} netid = {netid!r} ({_error(response)})\n"
+                                     f"Stopped after updating {written} of {len(to_write)} user(s).")
+            replacing = "" if is_blank(current) else f" (replacing {current!r})"
+            print(f"{'set' if args.apply else 'would set'} user {user_id} netid = {netid!r}{replacing}")
 
-    print(f"\nUpdated {len(to_write)} user(s).")
+    if args.apply:
+        print(f"\nUpdated {len(to_write)} user(s).")
+    else:
+        print(f"\nWould update {len(to_write)} user(s). Dry run: re-run with --apply to write.")
 
 
 if __name__ == "__main__":
