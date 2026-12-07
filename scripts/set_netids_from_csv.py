@@ -6,9 +6,10 @@ Meant for PIs who do not have a netid yet. The CSV needs a `user_id` column
 and a `user_netid` column. Rows whose `user_netid` is blank are ignored.
 Blank means missing, empty, whitespace, or 'null' / 'none' in any case.
 
-Rows that share a user_id or a netid with another row (for example two
-accounts for one person) are all skipped and reported in a loud warning
-at the start and end of the run; those are handled manually.
+Rows are skipped, and reported in a loud warning before anything is written
+and again at the end of the run, when they share a user_id or a netid with
+another row, or when their netid already belongs to a different user (for
+example two accounts for one person). Those are handled manually.
 
 Every other row is checked before anything is written. The run stops without
 changing anything if any of these turn up:
@@ -17,13 +18,12 @@ changing anything if any of these turn up:
 Users who already have the same netid (ignoring case and surrounding
 whitespace) are left alone.
 
-A netid that already belongs to a user outside the CSV is rejected by the API
-on write. Writing stops at the first failure and reports what was already set.
+If a write still fails, writing stops there and reports what was already set.
 
 Configuration is read from .env (or the environment):
   USERAPP_API_URL    API base URL; --api-url overrides it
   USERAPP_API_TOKEN  API token (`<id>.<secret>`) with permissions for
-                     GET /users/{user_id} and PATCH /users/{user_id}
+                     GET /users, GET /users/{user_id} and PATCH /users/{user_id}
 
 Dry run by default; pass --apply to write.
 
@@ -100,13 +100,32 @@ def plan(client: httpx.Client, rows: list[tuple[int, str]]):
     """
     Read every user in the CSV without writing anything.
 
-    Returns (changes, unchanged, overwrites, errors): changes and overwrites are
-    (user_id, current_netid, new_netid) to write, unchanged are user_ids that
-    already have the netid, and errors are reasons the run cannot go ahead.
+    Returns (changes, unchanged, overwrites, held, errors): changes and
+    overwrites are (user_id, current_netid, new_netid) to write, unchanged are
+    user_ids that already have the netid, held are (user_id, netid, holder_id)
+    for netids that belong to a different user, and errors are reasons the run
+    cannot go ahead.
     """
-    changes, unchanged, overwrites, errors = [], [], [], []
+    changes, unchanged, overwrites, held, errors = [], [], [], [], []
+
+    # Who already holds each netid, looked up in batches to keep URLs short
+    holders = {}
+    netids = sorted({value for _, netid in rows for value in (netid, netid.lower())})
+    for start in range(0, len(netids), 50):
+        batch = ",".join(netids[start:start + 50])
+        response = client.get("/users", params={"netid": f"in.({batch})", "page_size": 1000})
+        if response.status_code in (401, 403):
+            raise SystemExit(f"Token rejected ({_error(response)}); check USERAPP_API_TOKEN and its permissions")
+        if response.status_code != 200:
+            raise SystemExit(f"Could not look up existing netids, {_error(response)}")
+        holders.update({user["netid"].strip().lower(): user["id"] for user in response.json()})
 
     for user_id, netid in rows:
+        holder = holders.get(netid.lower())
+        if holder is not None and holder != user_id:
+            held.append((user_id, netid, holder))
+            continue
+
         response = client.get(f"/users/{user_id}")
         if response.status_code in (401, 403):
             raise SystemExit(f"Token rejected ({_error(response)}); check USERAPP_API_TOKEN and its permissions")
@@ -125,7 +144,7 @@ def plan(client: httpx.Client, rows: list[tuple[int, str]]):
         else:
             overwrites.append((user_id, current, netid))
 
-    return changes, unchanged, overwrites, errors
+    return changes, unchanged, overwrites, held, errors
 
 
 def main() -> None:
@@ -142,28 +161,33 @@ def main() -> None:
         raise SystemExit("Set USERAPP_API_URL in .env or pass --api-url")
     token = os.environ.get("USERAPP_API_TOKEN")
     if not token:
-        raise SystemExit("Set USERAPP_API_TOKEN in .env to an API token with GET and PATCH /users/{user_id} permissions")
+        raise SystemExit("Set USERAPP_API_TOKEN in .env to an API token with GET /users and "
+                         "GET and PATCH /users/{user_id} permissions")
 
     rows, duplicates = read_rows(args.csv_path)
-    if duplicates:
-        bar = "!" * 78
-        warning = "\n".join([
-            bar,
-            f"!!! WARNING: SKIPPED {len(duplicates)} DUPLICATE ROW(S). THESE MUST BE HANDLED MANUALLY.",
-            "!!! Each shares a user_id or netid with another row. None of these users were touched:",
-            *(f"!!!   user {user_id} -> {netid!r}" for user_id, netid in duplicates),
-            bar,
-        ])
-        # Printed now and again at the end, so it is not lost above a long run
-        print(warning + "\n", file=sys.stderr)
-        atexit.register(lambda: print("\n" + warning, file=sys.stderr))
-    if not rows:
-        print("No rows left to process.")
+    if not rows and not duplicates:
+        print("No rows with a netid; nothing to do.")
         return
 
     headers = {"Authorization": f"Bearer {token}"}
     with httpx.Client(base_url=api_url.rstrip("/"), headers=headers, timeout=30) as client:
-        changes, unchanged, overwrites, errors = plan(client, rows)
+        changes, unchanged, overwrites, held, errors = plan(client, rows) if rows else ([], [], [], [], [])
+
+        if duplicates or held:
+            bar = "!" * 78
+            warning = "\n".join([
+                bar,
+                f"!!! WARNING: SKIPPED {len(duplicates) + len(held)} ROW(S). THESE MUST BE HANDLED MANUALLY.",
+                *(["!!! Shares a user_id or netid with another row in the CSV:"] if duplicates else []),
+                *(f"!!!   user {user_id} -> {netid!r}" for user_id, netid in duplicates),
+                *(["!!! NetID already belongs to a different user:"] if held else []),
+                *(f"!!!   user {user_id} -> {netid!r} (held by user {holder})" for user_id, netid, holder in held),
+                "!!! None of these users were touched.",
+                bar,
+            ])
+            # Printed now and again at the end, so it is not lost above a long run
+            print(warning + "\n", file=sys.stderr)
+            atexit.register(lambda: print("\n" + warning, file=sys.stderr))
 
         if errors:
             print("ERROR: these rows have problems:", file=sys.stderr)
@@ -195,7 +219,6 @@ def main() -> None:
         print(f"\nUpdated {len(to_write)} user(s).")
     else:
         print(f"\nWould update {len(to_write)} user(s). Dry run: re-run with --apply to write.")
-
 
 if __name__ == "__main__":
     main()
