@@ -6,11 +6,14 @@ Meant for PIs who do not have a netid yet. The CSV needs a `user_id` column
 and a `user_netid` column. Rows whose `user_netid` is blank are ignored.
 Blank means missing, empty, whitespace, or 'null' / 'none' in any case.
 
-Every row is checked before anything is written. The run stops without
+Rows that share a user_id or a netid with another row (for example two
+accounts for one person) are all skipped and reported in a loud warning
+at the start and end of the run; those are handled manually.
+
+Every other row is checked before anything is written. The run stops without
 changing anything if any of these turn up:
   - a user already has a different netid (pass --overwrite to replace it)
   - a user_id that does not exist, or a user that cannot be read
-  - a user_id or netid that appears more than once in the CSV
 Users who already have the same netid (ignoring case and surrounding
 whitespace) are left alone.
 
@@ -30,6 +33,7 @@ Dry run by default; pass --apply to write.
 from __future__ import annotations
 
 import argparse
+import atexit
 import csv
 import os
 import sys
@@ -49,8 +53,12 @@ def is_blank(netid: str | None) -> bool:
     return netid is None or netid.strip().lower() in BLANK_NETIDS
 
 
-def read_rows(path: str) -> list[tuple[int, str]]:
-    """Return (user_id, netid) pairs for rows that carry a netid."""
+def read_rows(path: str) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+    """
+    Return (rows, duplicates) of (user_id, netid) pairs for rows that carry a
+    netid. A row whose user_id or netid (ignoring case) appears on another row
+    goes to duplicates instead of rows. Exactly repeated rows count once.
+    """
     with open(path, newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
         reader.fieldnames = [name.strip() for name in reader.fieldnames or []]
@@ -69,7 +77,15 @@ def read_rows(path: str) -> list[tuple[int, str]]:
             except ValueError:
                 raise SystemExit(f"Line {line_no}: user_id {raw_id!r} is not an integer")
             rows.append((user_id, netid))
-        return rows
+
+    rows = list(dict.fromkeys(rows))
+    id_counts = Counter(user_id for user_id, _ in rows)
+    netid_counts = Counter(netid.lower() for _, netid in rows)
+    duplicates = sorted(
+        (row for row in rows if id_counts[row[0]] > 1 or netid_counts[row[1].lower()] > 1),
+        key=lambda row: (row[1].lower(), row[0]),
+    )
+    return [row for row in rows if row not in duplicates], duplicates
 
 
 def _error(response: httpx.Response) -> str:
@@ -88,18 +104,9 @@ def plan(client: httpx.Client, rows: list[tuple[int, str]]):
     (user_id, current_netid, new_netid) to write, unchanged are user_ids that
     already have the netid, and errors are reasons the run cannot go ahead.
     """
-    id_counts = Counter(user_id for user_id, _ in rows)
-    netid_counts = Counter(netid.lower() for _, netid in rows)
     changes, unchanged, overwrites, errors = [], [], [], []
 
     for user_id, netid in rows:
-        if id_counts[user_id] > 1:
-            errors.append(f"user {user_id}: appears {id_counts[user_id]} times in the CSV")
-            continue
-        if netid_counts[netid.lower()] > 1:
-            errors.append(f"user {user_id}: netid {netid!r} appears {netid_counts[netid.lower()]} times in the CSV")
-            continue
-
         response = client.get(f"/users/{user_id}")
         if response.status_code in (401, 403):
             raise SystemExit(f"Token rejected ({_error(response)}); check USERAPP_API_TOKEN and its permissions")
@@ -137,9 +144,21 @@ def main() -> None:
     if not token:
         raise SystemExit("Set USERAPP_API_TOKEN in .env to an API token with GET and PATCH /users/{user_id} permissions")
 
-    rows = read_rows(args.csv_path)
+    rows, duplicates = read_rows(args.csv_path)
+    if duplicates:
+        bar = "!" * 78
+        warning = "\n".join([
+            bar,
+            f"!!! WARNING: SKIPPED {len(duplicates)} DUPLICATE ROW(S). THESE MUST BE HANDLED MANUALLY.",
+            "!!! Each shares a user_id or netid with another row. None of these users were touched:",
+            *(f"!!!   user {user_id} -> {netid!r}" for user_id, netid in duplicates),
+            bar,
+        ])
+        # Printed now and again at the end, so it is not lost above a long run
+        print(warning + "\n", file=sys.stderr)
+        atexit.register(lambda: print("\n" + warning, file=sys.stderr))
     if not rows:
-        print("No rows with a netid; nothing to do.")
+        print("No rows left to process.")
         return
 
     headers = {"Authorization": f"Bearer {token}"}
