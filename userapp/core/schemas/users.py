@@ -115,6 +115,8 @@ class MeGet(UserGetFull):
     impersonator: Optional[UserGet] = Field(default=None)
     # Staff, ALLOW_IMPERSONATE=true and not already viewing as someone: the UI offers "View as"
     can_impersonate: bool = Field(default=False)
+    # In the managers group of at least one project (PIs are by default): the UI offers Projects
+    manages_projects: bool = Field(default=False)
 
 
 class UserPost(BaseModel):

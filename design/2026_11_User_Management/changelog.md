@@ -78,6 +78,8 @@
 - Projects, groups and users each get a read-only Details page as their landing page; the old details form moves to a Metadata page, and each Details heading links to the page that edits that part ([details](#read-only-details-pages-and-metadata-pages)) [ui, projects, groups, users, addition, hil]
 - A Members page is the direct members only, with separate Groups (staff only) and Users tables; the old "Members → Users" pages redirect to Details, which holds the flat users table ([details](#members-pages-split-groups-and-users)) [ui, projects, groups, membership, clarification, hil]
 - Only staff make a project someone's primary project, through the existing `PATCH /users/{id}`, and that changes no membership ([details](#primary-project-star-stays-staff-only)) [api, ui, users, projects, clarification, hil]
+- A Details page section whose tables are all empty is hidden ([details](#empty-details-sections-are-hidden)) [ui, addition, hil]
+- `GET /projects` lists the projects a non-staff user manages, and the non-staff nav shows Projects to managers in place of Groups ([details](#managers-get-projects-instead-of-groups)) [api, ui, projects, permissions, addition, hil]
 
 # Detailed
 
@@ -1221,3 +1223,31 @@ The paths responses are `GroupPathsGet` (`group`, `paths`, `path_names`). The pr
 **Impact:** The reviewer who could not set a primary project was most likely not staff; the star is not offered to them.
 
 **Tags:** [api, ui, users, projects, clarification, hil]
+
+## Empty Details sections are hidden
+
+**Design says:** Silent.
+
+**What was done:** A section of a project, group or user Details page is hidden once every table in it has loaded with no rows (`HideWhenEmpty`, reported by `StaticTable` and `ServerTable`). A section that shows a message instead of a table (no PI group, a deleted group, no access) stays, and so does the Metadata section. The group Access section's Projects and Submit nodes sub-tables hide on their own, but only on the Details page; the Access page still shows both. The user's Submit Nodes section, which is chips rather than a table, is hidden when there are none. A hidden section stays mounted, so it comes back when a refresh brings rows.
+
+**Decided by:** HIL (user), 2026-12-07: "On the metadata page for the tables. If the table has no elements don't display it." Claude read "metadata page" as the Details pages, since the Metadata pages hold forms and no tables, and chose to hide the Submit Nodes chips too.
+
+**Why:** Empty tables only add headings and "No …" lines to a page meant for reading.
+
+**Impact:** UI only.
+
+**Tags:** [ui, addition, hil]
+
+## Managers get Projects instead of Groups
+
+**Design says:** Silent on the project list for non-staff.
+
+**What was done:** `GET /projects` is no longer staff only. Staff list every project; a signed-in non-staff user lists the projects they manage, meaning an effective member of the group that owns the project group (`membership.managed_projects_clause`). PIs are included because the pi group is in the managers group. Rows are the same `ProjectGetFull` that `GET /projects/{id}` already returns to them. Anyone else signed in gets an empty list; no login is a 403. `GET /me` gains `manages_projects`. The non-staff nav is Account, then Projects when `manages_projects`, then Application while the user is not active. Groups is gone from it. The Projects page is the staff table (Name, Staff, Status, Project URL, Last Contact), and its Add Project button is shown to staff only.
+
+**Decided by:** HIL (user), 2026-12-07: "Can you show Managers the projects table instead of the groups table. That will cover all the groups they can manage." Asked, the user chose opening `GET /projects` over a new route and the staff columns, and set the nav: "Managers see projects instead of groups. Non managers just see their own account page and application if they aren't active."
+
+**Why:** A project's Details page reaches its sub-groups and collaborations, which are the groups its managers administer.
+
+**Impact:** Supersedes the non-staff "Your groups" page as a nav destination; `/groups/` still works by URL. Someone who owns a group outside any project no longer has a nav link to it.
+
+**Tags:** [api, ui, projects, permissions, addition, hil]

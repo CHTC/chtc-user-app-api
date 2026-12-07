@@ -20,7 +20,7 @@ from userapp.api.util import get_one_endpoint
 from userapp.core.models.tables import User as UserTable, Token, Project, GroupEffectiveMember
 from userapp.core.models.enum import AuditActionEnum
 from userapp.core.services import audit
-from userapp.core.services.membership import administers_any_group, is_group_administrator
+from userapp.core.services.membership import administers_any_group, is_group_administrator, manages_any_project
 from userapp.core.schemas.note import NoteGet
 from userapp.core.schemas.users import MeGet, UserGet
 from userapp.core.schemas.general import JoinedProjectView
@@ -644,6 +644,7 @@ async def _me(session, user_token: TokenData) -> MeGet:
     user = await get_one_endpoint(session, UserTable, user_token.user_id, load_options=user_load_options)
     me = MeGet.model_validate(user)
     me.can_impersonate = impersonation_enabled() and bool(user.is_admin) and user_token.impersonator_id is None
+    me.manages_projects = await manages_any_project(session, user.id)
     if user_token.impersonator_id is not None:
         # None if the staff member was deleted meanwhile; the session then ends with the cookie
         staff = await session.get(UserTable, user_token.impersonator_id)

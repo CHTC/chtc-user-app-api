@@ -293,7 +293,9 @@ class TestProjectCreation:
 
     def test_requires_staff(self, nonadmin_client):
         assert nonadmin_client.post("/projects", json=project_data_f()).status_code == 403
-        assert nonadmin_client.get("/projects").status_code == 403
+
+    def test_list_needs_a_login(self, api_client):
+        assert api_client.get("/projects").status_code == 403
 
 
 class TestProjectPermissions:
@@ -377,21 +379,43 @@ class TestProjectPermissions:
         assert outsider.delete(f"/projects/{pid}/users/{target['id']}").status_code == 403
         assert outsider.post(f"/projects/{pid}/pis", json={"user_id": target['id']}).status_code == 403
         assert outsider.delete(f"/projects/{pid}").status_code == 403
-        assert outsider.get("/projects").status_code == 403
+        assert pid not in {p['id'] for p in outsider.get("/projects").json()}
+        assert outsider.get("/me").json()['manages_projects'] is False
 
     def test_unknown_project_is_404_for_non_staff(self, roles):
         assert roles["clients"]["outsider"].get("/projects/999999999").status_code == 404
         assert roles["clients"]["outsider"].put("/projects/999999999", json={"description": "x"}).status_code == 404
 
-    def test_pi_and_manager_can_view_but_not_list(self, roles):
+    def test_pi_and_manager_can_view(self, roles):
         project = roles["project"]
         for role in ("pi", "manager"):
             client = roles["clients"][role]
             assert client.get(f"/projects/{project['id']}").status_code == 200, role
             assert client.get(f"/projects/{project['id']}/users").status_code == 200, role
             assert client.get(f"/projects/{project['id']}/pis").status_code == 200, role
-            assert client.get("/projects").status_code == 403, role
             assert client.get(f"/projects/{project['id']}/notes").status_code == 403, "Notes stay staff only"
+
+    def test_managers_list_only_the_projects_they_manage(self, existing_admin_client, roles, project_factory):
+        project = roles["project"]
+        other = project_factory()
+
+        # PIs manage through the pi group, which is in the managers group
+        for role in ("pi", "manager"):
+            client = roles["clients"][role]
+            response = client.get("/projects")
+            assert response.status_code == 200, response.text
+            assert [p['id'] for p in response.json()] == [project['id']], role
+            assert response.headers["X-Total-Count"] == "1", role
+            assert response.json()[0] == client.get(f"/projects/{project['id']}").json(), "Rows match GET /projects/{id}"
+            assert client.get("/me").json()['manages_projects'] is True, role
+
+        # A plain member of the project group does not manage it
+        target = roles["users"]["target"]
+        assert existing_admin_client.post(f"/projects/{project['id']}/users", json={"user_id": target['id']}).status_code == 201
+        assert roles["clients"]["target"].get("/projects").json() == []
+        assert roles["clients"]["target"].get("/me").json()['manages_projects'] is False
+
+        assert other['id'] in {p['id'] for p in existing_admin_client.get("/projects?page_size=1000").json()}
 
     def test_pi_and_manager_see_name_netid_and_email1_only(self, existing_admin_client, roles):
         """Non-staff see no more of another user than name, netid and email1, and cannot filter on the rest"""

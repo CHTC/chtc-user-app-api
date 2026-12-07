@@ -86,9 +86,22 @@ async def check_can_view_project(project_id: int, session=Depends(session_genera
     raise HTTPException(status_code=403, detail="User may not view this project")
 
 
-@router.get("", dependencies=staff_only)
-async def get_projects(response: Response, page: int = 0, page_size: int = 100, filter_query_params=Depends(get_filter_query_params), session=Depends(session_generator)) -> list[ProjectGetFull]:
-    return await list_endpoint(session, ProjectTable, response, filter_query_params, page, page_size, load_options=project_load_options)
+@router.get("")
+async def get_projects(response: Response, page: int = 0, page_size: int = 100, filter_query_params=Depends(get_filter_query_params), session=Depends(session_generator), is_admin=Depends(is_admin), user_token=Depends(get_user_from_cookie)) -> list[ProjectGetFull]:
+    """Staff list every project. Anyone else lists only the projects they manage (an empty list
+    when that is none), each as GET /projects/{id} gives it to them."""
+
+    if not is_admin and user_token is None:
+        raise HTTPException(status_code=403, detail="User is not an admin")
+
+    select_stmt = select(ProjectTable)
+    if not is_admin:
+        select_stmt = select_stmt.where(membership.managed_projects_clause(user_token.user_id))
+
+    return await list_select_stmt(
+        session, select_stmt, ProjectTable, response, filter_query_params, page, page_size,
+        load_options=project_load_options,
+    )
 
 
 @router.delete("/{project_id}", status_code=204, dependencies=staff_only)
