@@ -118,9 +118,10 @@ def main() -> None:
 
             warning = ""
             if skipped:
-                bar = "=" * 78
-                warning = "\n".join([bar, f"WARNING: skipped {len(skipped)} row(s). These users were not touched "
-                                          "and must be handled manually:", *skipped, bar])
+                lines = [f"WARNING: skipped {len(skipped)} row(s). These users were not touched "
+                         "and must be handled manually:", *skipped]
+                bar = "=" * max(len(line) for line in lines)
+                warning = "\n".join([bar, *lines, bar])
                 if sys.stdout.isatty():
                     warning = f"\033[33m{warning}\033[0m"  # yellow
                 print(warning + "\n")
