@@ -175,15 +175,15 @@ def main() -> None:
             changes, unchanged, overwrites, held, errors = plan(client, rows) if rows else ([], [], [], [], [])
 
             if duplicates or held:
-                bar = "!" * 78
+                bar = "=" * 78
                 warning = "\n".join([
                     bar,
-                    f"!!! WARNING: SKIPPED {len(duplicates) + len(held)} ROW(S). THESE MUST BE HANDLED MANUALLY.",
-                    *(["!!! Shares a user_id or netid with another row in the CSV:"] if duplicates else []),
-                    *(f"!!!   user {user_id} -> {netid!r}" for user_id, netid in duplicates),
-                    *(["!!! NetID already belongs to a different user:"] if held else []),
-                    *(f"!!!   user {user_id} -> {netid!r} (held by user {holder})" for user_id, netid, holder in held),
-                    "!!! None of these users were touched.",
+                    f"WARNING: skipped {len(duplicates) + len(held)} row(s). These users were not touched "
+                    "and must be handled manually.",
+                    *(["Shares a user_id or netid with another row in the CSV:"] if duplicates else []),
+                    *(f"  user {user_id} -> {netid!r}" for user_id, netid in duplicates),
+                    *(["NetID already belongs to a different user:"] if held else []),
+                    *(f"  user {user_id} -> {netid!r} (held by user {holder})" for user_id, netid, holder in held),
                     bar,
                 ])
                 # Printed now and again at the end, so it is not lost above a long run
