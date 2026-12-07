@@ -864,9 +864,115 @@ class TestHistoryFolding:
             (10, True, week.start_sec + hour, week.end_sec + hour): 2,
         }
         # Removed and the rest are asked for separately, both bounded by the
-        # window's start below and the snapshot above.
+        # window's start below and the snapshot above, and by placement before
+        # the window closed.
         assert len(calls) == 2
-        assert all(params == ["alice", week.start_sec, week.end_sec + 99] for _, params in calls)
+        assert all("QDate < ?" in sql for sql, _ in calls)
+        assert all(params == ["alice", week.start_sec, week.end_sec + 99, week.end_sec] for _, params in calls)
+
+    def test_every_per_owner_history_query_stops_at_the_window_end(self, monkeypatch):
+        """Jobs placed after the window closed are never asked for, by any of
+        the window's history queries."""
+        week = self.week
+        calls = self._fake_db(monkeypatch, lambda sql, params: [])
+        snapshot = week.end_sec + 99
+
+        async def every_query():
+            await _util.fetch_terminal_groups("alice", week, snapshot)
+            await _util.fetch_started_groups("alice", week, snapshot)
+            await _util.fetch_window_batches("alice", week, snapshot)
+
+        asyncio.run(every_query())
+
+        assert len(calls) == 4
+        for sql, params in calls:
+            assert "QDate < ?" in sql
+            assert params[-1] == week.end_sec
+
+    def _one_week_of_history(self, monkeypatch):
+        """A fake htcondordb holding one week for alice, and its call log.
+
+        Cluster 20 is live and finished some jobs in the window; 9 and 11 are in
+        the window without their proc 0; 10 has its proc 0 in the window.
+        """
+        week = self.week
+        hour = _util.BUCKET_SECONDS
+        inside = week.start_sec + 5 * hour
+        live = [(20, 3, inside, 1, None, inside, "live-batch")]
+        removed = [(9, week.start_sec - 50 * hour, inside, 4)]
+        completed = [(10, inside, inside + hour, 6), (11, inside, inside + 2 * hour, 2), (20, inside, inside + hour, 3)]
+        started = [(10, 4, inside, inside, inside + hour, 6), (20, 4, inside, inside, inside + hour, 3)]
+
+        def answer(sql, params):
+            if f"FROM {_util.JOBS_TABLE}" in sql:
+                return live
+            if sql.startswith("SELECT ClusterId, ProcId FROM"):
+                return []  # nothing live has just finished
+            if "time_bucket(JobStartDate" in sql:
+                return started
+            if "ClusterId >= ?" in sql:
+                return [(9, "b9", 1), (11, "b11", 1)]
+            if "ProcId == 0" in sql:
+                return [(10, "b10", 1)]
+            if "== 3" in sql:
+                return removed
+            if "!= 3" in sql:
+                return completed
+            raise AssertionError(f"unexpected statement: {sql}")
+
+        return self._fake_db(monkeypatch, answer)
+
+    def _load_one_week(self, monkeypatch, cache_seconds):
+        """Both calendar endpoints for one week, asked for together as the
+        viewer does, with every cache cold. Returns the payloads less their
+        timestamps, and the statements sent."""
+        monkeypatch.setattr(_util, "CACHE_SECONDS", cache_seconds)
+        for store in ("_live_cache", "_live_cache_locks", "_week_cache", "_week_cache_locks"):
+            monkeypatch.setattr(_util, store, {})
+        calls = self._one_week_of_history(monkeypatch)
+        start, end = "2026-08-28", "2026-09-04"
+
+        async def page():
+            return await asyncio.gather(
+                _util.build_job_series("alice", 7, 24, start=start, end=end),
+                _util.build_job_day_summary("alice", 7, start=start, end=end),
+            )
+
+        payloads = asyncio.run(page())
+        for payload in payloads:
+            payload.pop("generatedAt", None)
+        return payloads, calls
+
+    @staticmethod
+    def _count(calls, marker):
+        return sum(marker(sql) for sql, _ in calls)
+
+    def test_series_and_day_summary_send_the_week_shared_statements_once(self, monkeypatch):
+        _, calls = self._load_one_week(monkeypatch, cache_seconds=60)
+
+        terminal = self._count(calls, lambda sql: "time_bucket(JobStartDate" not in sql and ("== 3" in sql or "!= 3" in sql))
+        window_batches = self._count(calls, lambda sql: "ProcId == 0" in sql and "EnteredHistoryTime" in sql)
+        lookups = self._count(calls, lambda sql: "ClusterId >= ?" in sql)
+        started = self._count(calls, lambda sql: "time_bucket(JobStartDate" in sql)
+
+        assert (terminal, window_batches, lookups, started) == (2, 1, 1, 1)
+
+    def test_sharing_the_week_changes_no_answer(self, monkeypatch):
+        shared, _ = self._load_one_week(monkeypatch, cache_seconds=60)
+        unshared, calls = self._load_one_week(monkeypatch, cache_seconds=0)
+
+        # Without the cache each endpoint sends its own terminal groups.
+        assert self._count(calls, lambda sql: "ClusterId >= ?" in sql) == 2
+        assert shared == unshared
+
+    def test_the_lookup_skips_clusters_the_live_queue_or_window_already_named(self, monkeypatch):
+        (series, _), calls = self._load_one_week(monkeypatch, cache_seconds=60)
+
+        [lookup] = [params for sql, params in calls if "ClusterId >= ?" in sql]
+        assert lookup == ["alice", 9, 11]
+        assert {entry["cluster"]: entry["batch"] for entry in series["series"]} == {
+            9: "b9", 10: "b10", 11: "b11", 20: "live-batch",
+        }
 
     @staticmethod
     def _user_day_answer(main, memory, disk):

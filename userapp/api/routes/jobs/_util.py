@@ -175,8 +175,10 @@ CACHE_MAX_ENTRIES = 64
 DAY_CACHE_SECONDS_PAST = float(os.environ.get("JOB_DAY_CACHE_SECONDS", "21600"))
 
 # A long range would otherwise open one query per day all at once, which costs
-# htcondordb more than it costs this process.
-DAY_FETCH_CONCURRENCY = int(os.environ.get("JOB_DAY_CONCURRENCY", "12"))
+# htcondordb more than it costs this process. Measured on ap2001 for a 30-day
+# table: 12 at once saturated it (119 s, and one load in three timed out); 8 took
+# 90 s, 4 took 32 s, and 2 took 45 s.
+DAY_FETCH_CONCURRENCY = int(os.environ.get("JOB_DAY_CONCURRENCY", "4"))
 
 # Longest range that may be asked for. A year of days still answers, but slowly
 # enough that it is worth making the caller opt into it a quarter at a time.
@@ -458,10 +460,16 @@ def _owner_history(owner: str, calendar: Calendar, snapshot: int) -> tuple[str, 
     The upper bound is the moment the live queue was read, so history and the
     queue describe one instant: a job that left the queue after the read is still
     counted as live, and not a second time as finished.
+
+    QDate before the window's end is the half of Calendar.open_inside that a
+    plain AND can say. open_inside still applies it, but asking here keeps
+    htcondordb from reading and returning every job placed after a past window
+    closed. Measured on ap2001: past weeks 2.2 to 11.8 times faster with every
+    answer unchanged, the current week no different.
     """
     return (
-        "Owner == ? && EnteredHistoryTime >= ? && EnteredHistoryTime < ?",
-        [owner, calendar.start_sec, snapshot],
+        "Owner == ? && EnteredHistoryTime >= ? && EnteredHistoryTime < ? && QDate < ?",
+        [owner, calendar.start_sec, snapshot, calendar.end_sec],
     )
 
 
@@ -564,24 +572,30 @@ async def fetch_window_batches(owner: str, calendar: Calendar, snapshot: int) ->
     )
 
 
-async def tally_history_batches(
-    tally: dict[int, dict[str, int]], owner: str, window_rows: list[tuple], clusters: set[int]
-) -> None:
-    """Fold the window's proc-0 batch names into `tally`, then look up the rest.
+async def history_batches(
+    owner: str, window_rows: list[tuple], clusters: set[int], live_clusters: set[int]
+) -> dict[int, dict[str, int]]:
+    """The batch names history holds for a window: its proc-0 names, then a
+    lookup for the rest.
 
     A cluster can be in the window without its proc 0: a long cluster whose
     first job finished before the window opened. Those are asked for by
     ClusterId, which the archive zone-maps, so the lookup skips straight to the
     segments that hold them instead of scanning the owner's whole history.
-    Clusters already tallied, from the window or from the live queue, are not
-    asked for again.
+    Clusters already named, by the window or by the live queue, are not asked
+    for again.
+
+    Returned as its own tally rather than folded into the caller's, so that the
+    series and the day summary for one week can share it (see
+    fetch_week_history). merge_batches adds it to theirs.
     """
+    tally: dict[int, dict[str, int]] = {}
     for cluster_id, name, count in window_rows:
         note_batch(tally, cluster_id, name, count)
 
-    missing = {cluster for cluster in clusters if cluster not in tally}
+    missing = {cluster for cluster in clusters if cluster not in tally and cluster not in live_clusters}
     if not missing:
-        return
+        return tally
     rows = await db_query(
         f"SELECT ClusterId, JobBatchName, COUNT(*) FROM {HISTORY_TABLE} "
         "WHERE Owner == ? && ProcId == 0 && ClusterId >= ? && ClusterId <= ? "
@@ -591,6 +605,14 @@ async def tally_history_batches(
     for cluster_id, name, count in rows:
         if _as_int(cluster_id) in missing:
             note_batch(tally, cluster_id, name, count)
+    return tally
+
+
+def merge_batches(tally: dict[int, dict[str, int]], other: dict[int, dict[str, int]]) -> None:
+    """Add `other`'s counts into `tally`, leaving `other` as it was."""
+    for cluster, counts in other.items():
+        for name, count in counts.items():
+            note_batch(tally, cluster, name, count)
 
 
 # --- Live queue ---------------------------------------------------------------
@@ -855,6 +877,13 @@ _live_cache: dict[tuple, tuple[float, Any]] = {}
 _live_cache_locks: dict[tuple, asyncio.Lock] = {}
 LIVE_CACHE_MAX_ENTRIES = 64
 
+# The history both /jobs/series and /jobs/day-summary read for one window. Kept
+# apart from the payloads for the same reason as the queue: it is an input
+# shared by two payloads, not an answer.
+_week_cache: dict[tuple, tuple[float, Any]] = {}
+_week_cache_locks: dict[tuple, asyncio.Lock] = {}
+WEEK_CACHE_MAX_ENTRIES = 64
+
 
 async def _cached_in(
     store: dict,
@@ -907,6 +936,42 @@ async def cached_day(key: tuple, ttl: float, build: Callable[[], Awaitable[Any]]
     today cannot. See `day_cache_ttl`.
     """
     return await _cached_in(_day_cache, _day_cache_locks, key, ttl, DAY_CACHE_MAX_ENTRIES, build)
+
+
+async def fetch_week_history(
+    owner: str, calendar: Calendar, snapshot: int, live_jobs: dict[str, dict]
+) -> tuple[dict[tuple[int, bool, int, int], int], dict[int, dict[str, int]]]:
+    """The terminal groups and history's batch names for one window, read once
+    for both endpoints.
+
+    The calendar viewer asks for /jobs/series and /jobs/day-summary of the same
+    week together, and both need these same statements with the same
+    parameters: the terminal groups, the proc-0 batch names and the lookup for
+    clusters missing theirs. The first request runs them and the other waits on
+    the lock for its result, as both already do for the live queue. That cuts a
+    six-week calendar from 44-50 statements to 26-29.
+
+    Keyed by the snapshot as well as the window: both requests get theirs from
+    one cached read of the queue, and a request that read a newer queue must not
+    be handed history bounded by an older one. The live jobs need no place in the
+    key; they follow from the owner, the window and the snapshot.
+
+    Callers must treat what comes back as read-only, since the other endpoint
+    reads the same objects.
+    """
+    async def build() -> tuple[dict, dict]:
+        terminal, batch_rows = await asyncio.gather(
+            fetch_terminal_groups(owner, calendar, snapshot),
+            fetch_window_batches(owner, calendar, snapshot),
+        )
+        live_clusters = {_as_int(job.get("ClusterId")) for job in live_jobs.values()}
+        batches = await history_batches(owner, batch_rows, {key[0] for key in terminal}, live_clusters)
+        return terminal, batches
+
+    return await _cached_in(
+        _week_cache, _week_cache_locks, ("week", owner, calendar.start_sec, calendar.end_sec, snapshot),
+        CACHE_SECONDS, WEEK_CACHE_MAX_ENTRIES, build,
+    )
 
 
 # --- Series payload -----------------------------------------------------------
@@ -992,10 +1057,7 @@ async def build_job_series(
 
     # The queue first: its read time is the snapshot history is bounded by.
     live_jobs, live_errors, snapshot = await fetch_live_jobs(owner, calendar)
-    terminal, batch_rows = await asyncio.gather(
-        fetch_terminal_groups(owner, calendar, snapshot),
-        fetch_window_batches(owner, calendar, snapshot),
-    )
+    terminal, history_batch_tally = await fetch_week_history(owner, calendar, snapshot, live_jobs)
 
     # 1. Live queue: the only source for jobs that have not finished.
     for job in live_jobs.values():
@@ -1024,7 +1086,7 @@ async def build_job_series(
         if end_bin >= 0:
             (entry["removed"] if removed else entry["completed"])[end_bin] += count
 
-    await tally_history_batches(batch_tally, owner, batch_rows, {key[0] for key in terminal})
+    merge_batches(batch_tally, history_batch_tally)
 
     # 3. Publish, largest cluster first so batch membership is built in a
     #    deterministic order, then keyed by cluster for the viewer's picker.
@@ -1509,10 +1571,11 @@ async def build_job_day_summary(
 
     # The queue first: its read time is the snapshot history is bounded by.
     live_jobs, live_errors, snapshot = await fetch_live_jobs(owner, calendar)
-    terminal, started, batch_rows = await asyncio.gather(
-        fetch_terminal_groups(owner, calendar, snapshot),
+    # Start times are the one thing only the day summary asks for, so that
+    # statement runs alongside the ones shared with the series.
+    (terminal, history_batch_tally), started = await asyncio.gather(
+        fetch_week_history(owner, calendar, snapshot, live_jobs),
         fetch_started_groups(owner, calendar, snapshot),
-        fetch_window_batches(owner, calendar, snapshot),
     )
 
     # 1. Finished jobs that ran.
@@ -1586,7 +1649,7 @@ async def build_job_day_summary(
             "records carry no hold data to pair them with.", aggregator.held_live,
         )
 
-    await tally_history_batches(aggregator.batch_tally, owner, batch_rows, {key[0] for key in terminal})
+    merge_batches(aggregator.batch_tally, history_batch_tally)
 
     sources = _sources(len(live_jobs), live_errors)
     sources["adstash"]["terminalRecords"] = (
