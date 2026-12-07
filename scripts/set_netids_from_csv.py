@@ -20,6 +20,7 @@ Dry run by default; pass --apply to write.
 import argparse
 import csv
 import os
+import sys
 from collections import Counter
 
 import httpx
@@ -120,6 +121,8 @@ def main() -> None:
                 bar = "=" * 78
                 warning = "\n".join([bar, f"WARNING: skipped {len(skipped)} row(s). These users were not touched "
                                           "and must be handled manually:", *skipped, bar])
+                if sys.stdout.isatty():
+                    warning = f"\033[33m{warning}\033[0m"  # yellow
                 print(warning + "\n")
 
             if errors:
@@ -145,4 +148,10 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit as exc:
+        # Every error exits with its message; show it in red on a terminal
+        if isinstance(exc.code, str) and sys.stderr.isatty():
+            exc.code = f"\033[31m{exc.code}\033[0m"
+        raise
