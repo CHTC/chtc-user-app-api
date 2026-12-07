@@ -11,7 +11,7 @@ Set netids for users who don't have one yet, from a CSV with `user_id` and
   different netid (pass --overwrite to replace those).
 
 Reads USERAPP_API_URL and USERAPP_API_TOKEN from .env. The token needs
-GET /users, GET /users/{user_id} and PATCH /users/{user_id}.
+GET /users and PATCH /users/{user_id}.
 
 Dry run by default; pass --apply to write.
 
@@ -80,27 +80,31 @@ def main() -> None:
     to_write, errors = [], []
     try:
         with httpx.Client(base_url=api_url.rstrip("/"), headers={"Authorization": f"Bearer {token}"}, timeout=30) as client:
-            # Who already holds each netid, looked up in batches to keep URLs short
-            holders = {}
+            # Fetch the CSV's users and anyone already holding one of its netids, in batches to keep URLs short
+            current_netids, holders = {}, {}
             netids = sorted({value for _, netid in rows for value in (netid, netid.lower())})
-            for start in range(0, len(netids), 50):
-                response = client.get("/users", params={"netid": f"in.({','.join(netids[start:start + 50])})",
-                                                        "page_size": 1000})
-                if response.status_code != 200:
-                    raise SystemExit(f"ERROR: could not look up existing netids ({error(response)}); "
-                                     "check USERAPP_API_TOKEN in .env and its permissions")
-                holders.update({user["netid"].strip().lower(): user["id"] for user in response.json()})
+            user_ids = sorted({str(user_id) for user_id, _ in rows})
+            for column, values in (("netid", netids), ("id", user_ids)):
+                for start in range(0, len(values), 50):
+                    response = client.get("/users", params={column: f"in.({','.join(values[start:start + 50])})",
+                                                            "page_size": 1000})
+                    if response.status_code != 200:
+                        raise SystemExit(f"ERROR: could not look up users ({error(response)}); "
+                                         "check USERAPP_API_TOKEN in .env and its permissions")
+                    for user in response.json():
+                        current_netids[user["id"]] = user["netid"]
+                        if not is_blank(user["netid"]):
+                            holders[user["netid"].strip().lower()] = user["id"]
 
             for user_id, netid in rows:
                 holder = holders.get(netid.lower(), user_id)
                 if holder != user_id:
                     skipped.append(f"  user {user_id} -> {netid!r} (already belongs to user {holder})")
                     continue
-                response = client.get(f"/users/{user_id}")
-                if response.status_code != 200:
-                    errors.append(f"  user {user_id}: {error(response)}")
+                if user_id not in current_netids:
+                    errors.append(f"  user {user_id}: no such user")
                     continue
-                current = response.json().get("netid")
+                current = current_netids[user_id]
                 if is_blank(current):
                     to_write.append((user_id, netid, ""))
                 elif current.strip().lower() == netid.lower():
