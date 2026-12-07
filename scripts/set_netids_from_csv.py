@@ -170,50 +170,54 @@ def main() -> None:
         return
 
     headers = {"Authorization": f"Bearer {token}"}
-    with httpx.Client(base_url=api_url.rstrip("/"), headers=headers, timeout=30) as client:
-        changes, unchanged, overwrites, held, errors = plan(client, rows) if rows else ([], [], [], [], [])
+    try:
+        with httpx.Client(base_url=api_url.rstrip("/"), headers=headers, timeout=30) as client:
+            changes, unchanged, overwrites, held, errors = plan(client, rows) if rows else ([], [], [], [], [])
 
-        if duplicates or held:
-            bar = "!" * 78
-            warning = "\n".join([
-                bar,
-                f"!!! WARNING: SKIPPED {len(duplicates) + len(held)} ROW(S). THESE MUST BE HANDLED MANUALLY.",
-                *(["!!! Shares a user_id or netid with another row in the CSV:"] if duplicates else []),
-                *(f"!!!   user {user_id} -> {netid!r}" for user_id, netid in duplicates),
-                *(["!!! NetID already belongs to a different user:"] if held else []),
-                *(f"!!!   user {user_id} -> {netid!r} (held by user {holder})" for user_id, netid, holder in held),
-                "!!! None of these users were touched.",
-                bar,
-            ])
-            # Printed now and again at the end, so it is not lost above a long run
-            print(warning + "\n", file=sys.stderr)
-            atexit.register(lambda: print("\n" + warning, file=sys.stderr))
+            if duplicates or held:
+                bar = "!" * 78
+                warning = "\n".join([
+                    bar,
+                    f"!!! WARNING: SKIPPED {len(duplicates) + len(held)} ROW(S). THESE MUST BE HANDLED MANUALLY.",
+                    *(["!!! Shares a user_id or netid with another row in the CSV:"] if duplicates else []),
+                    *(f"!!!   user {user_id} -> {netid!r}" for user_id, netid in duplicates),
+                    *(["!!! NetID already belongs to a different user:"] if held else []),
+                    *(f"!!!   user {user_id} -> {netid!r} (held by user {holder})" for user_id, netid, holder in held),
+                    "!!! None of these users were touched.",
+                    bar,
+                ])
+                # Printed now and again at the end, so it is not lost above a long run
+                print(warning + "\n", file=sys.stderr)
+                atexit.register(lambda: print("\n" + warning, file=sys.stderr))
 
-        if errors:
-            print("ERROR: these rows have problems:", file=sys.stderr)
-            for reason in errors:
-                print(f"  {reason}", file=sys.stderr)
-            raise SystemExit("Nothing was changed. Fix the CSV and re-run.")
+            if errors:
+                print("ERROR: these rows have problems:", file=sys.stderr)
+                for reason in errors:
+                    print(f"  {reason}", file=sys.stderr)
+                raise SystemExit("Nothing was changed. Fix the CSV and re-run.")
 
-        if overwrites and not args.overwrite:
-            print(f"ERROR: {len(overwrites)} user(s) already have a different netid:", file=sys.stderr)
-            for user_id, current, netid in overwrites:
-                print(f"  user {user_id}: has {current!r}, CSV says {netid!r}", file=sys.stderr)
-            raise SystemExit("Nothing was changed. This script is meant for users without a netid; "
-                             "pass --overwrite to replace these.")
+            if overwrites and not args.overwrite:
+                print(f"ERROR: {len(overwrites)} user(s) already have a different netid:", file=sys.stderr)
+                for user_id, current, netid in overwrites:
+                    print(f"  user {user_id}: has {current!r}, CSV says {netid!r}", file=sys.stderr)
+                raise SystemExit("Nothing was changed. This script is meant for users without a netid; "
+                                 "pass --overwrite to replace these.")
 
-        for user_id in unchanged:
-            print(f"user {user_id}: already has this netid, leaving it")
+            for user_id in unchanged:
+                print(f"user {user_id}: already has this netid, leaving it")
 
-        to_write = changes + overwrites
-        for written, (user_id, current, netid) in enumerate(to_write):
-            if args.apply:
-                response = client.patch(f"/users/{user_id}", json={"netid": netid})
-                if response.status_code != 200:
-                    raise SystemExit(f"ERROR: failed to set user {user_id} netid = {netid!r} ({_error(response)})\n"
-                                     f"Stopped after updating {written} of {len(to_write)} user(s).")
-            replacing = "" if is_blank(current) else f" (replacing {current!r})"
-            print(f"{'set' if args.apply else 'would set'} user {user_id} netid = {netid!r}{replacing}")
+            to_write = changes + overwrites
+            for written, (user_id, current, netid) in enumerate(to_write):
+                if args.apply:
+                    response = client.patch(f"/users/{user_id}", json={"netid": netid})
+                    if response.status_code != 200:
+                        raise SystemExit(f"ERROR: failed to set user {user_id} netid = {netid!r} ({_error(response)})\n"
+                                         f"Stopped after updating {written} of {len(to_write)} user(s).")
+                replacing = "" if is_blank(current) else f" (replacing {current!r})"
+                print(f"{'set' if args.apply else 'would set'} user {user_id} netid = {netid!r}{replacing}")
+    except httpx.RequestError as exc:
+        raise SystemExit(f"ERROR: could not reach the API at {api_url} ({exc}). "
+                         "Any user printed as 'set' above was updated; nothing after it was.")
 
     if args.apply:
         print(f"\nUpdated {len(to_write)} user(s).")
