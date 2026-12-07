@@ -64,7 +64,7 @@ def read_rows(path: str) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
         reader.fieldnames = [name.strip() for name in reader.fieldnames or []]
         missing = {USER_ID_COLUMN, NETID_COLUMN} - set(reader.fieldnames)
         if missing:
-            raise SystemExit(f"CSV is missing column(s): {', '.join(sorted(missing))}")
+            raise SystemExit(f"ERROR: CSV is missing column(s): {', '.join(sorted(missing))}")
 
         rows = []
         for line_no, row in enumerate(reader, start=2):
@@ -75,7 +75,7 @@ def read_rows(path: str) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
             try:
                 user_id = int(raw_id)
             except ValueError:
-                raise SystemExit(f"Line {line_no}: user_id {raw_id!r} is not an integer")
+                raise SystemExit(f"ERROR: CSV line {line_no}: user_id {raw_id!r} is not an integer")
             rows.append((user_id, netid))
 
     rows = list(dict.fromkeys(rows))
@@ -115,9 +115,9 @@ def plan(client: httpx.Client, rows: list[tuple[int, str]]):
         batch = ",".join(netids[start:start + 50])
         response = client.get("/users", params={"netid": f"in.({batch})", "page_size": 1000})
         if response.status_code in (401, 403):
-            raise SystemExit(f"Token rejected ({_error(response)}); check USERAPP_API_TOKEN and its permissions")
+            raise SystemExit(f"ERROR: token rejected ({_error(response)}); check USERAPP_API_TOKEN and its permissions")
         if response.status_code != 200:
-            raise SystemExit(f"Could not look up existing netids, {_error(response)}")
+            raise SystemExit(f"ERROR: could not look up existing netids, {_error(response)}")
         holders.update({user["netid"].strip().lower(): user["id"] for user in response.json()})
 
     for user_id, netid in rows:
@@ -128,7 +128,7 @@ def plan(client: httpx.Client, rows: list[tuple[int, str]]):
 
         response = client.get(f"/users/{user_id}")
         if response.status_code in (401, 403):
-            raise SystemExit(f"Token rejected ({_error(response)}); check USERAPP_API_TOKEN and its permissions")
+            raise SystemExit(f"ERROR: token rejected ({_error(response)}); check USERAPP_API_TOKEN and its permissions")
         if response.status_code == 404:
             errors.append(f"user {user_id}: no such user")
             continue
@@ -158,10 +158,10 @@ def main() -> None:
     load_dotenv()
     api_url = args.api_url or os.environ.get("USERAPP_API_URL")
     if not api_url:
-        raise SystemExit("Set USERAPP_API_URL in .env or pass --api-url")
+        raise SystemExit("ERROR: set USERAPP_API_URL in .env or pass --api-url")
     token = os.environ.get("USERAPP_API_TOKEN")
     if not token:
-        raise SystemExit("Set USERAPP_API_TOKEN in .env to an API token with GET /users and "
+        raise SystemExit("ERROR: set USERAPP_API_TOKEN in .env to an API token with GET /users and "
                          "GET and PATCH /users/{user_id} permissions")
 
     rows, duplicates = read_rows(args.csv_path)
