@@ -71,6 +71,13 @@
 - Automatic entries skip `created_at`/`updated_at`, redact the token hash, put changes to a user's row on that user's own log, and show a group deletion's consequences on the group's history ([details](#what-automatic-audit-entries-record)) [audit, users, groups, clarification, autonomous]
 - Bulk ORM `UPDATE`/`DELETE` statements on tracked tables are refused, and the routes that used them now change rows through the session ([details](#bulk-writes-are-refused-so-nothing-skips-the-log)) [audit, api, projects, addition, autonomous]
 - Rows the database removes or changes by itself through foreign key cascades are not logged ([details](#database-cascades-are-not-logged)) [audit, schema, omission, autonomous]
+- Group owners add and remove users only; adding or removing a member group is staff-only on every route, and non-staff `GET /groups` lists only the groups they administer again ([details](#owners-manage-users-staff-manage-member-groups)) [api, ui, groups, membership, permissions, deviation, hil]
+- A project's groups fall into sub-groups, collaborations and access groups, read through `GET /projects/{id}/sub_groups`, `/collaborations` and the staff-only `/access_groups`, and shown as three tables on the project's Access page ([details](#project-sub-groups-collaborations-and-access-groups)) [api, ui, projects, groups, addition, hil]
+- Sub-groups leave out the project's pi group and anything reached only through it, and access groups leave out the project's own groups ([details](#what-the-three-project-tables-leave-out)) [api, projects, groups, clarification, autonomous]
+- `GroupGet` carries `owner_group_name`, and the groups list names each owner (cut to 10 characters) and no longer shows the GID ([details](#groups-list-names-owners-and-drops-the-gid)) [api, ui, groups, lists, addition, hil]
+- Projects, groups and users each get a read-only Details page as their landing page; the old details form moves to a Metadata page, and each Details heading links to the page that edits that part ([details](#read-only-details-pages-and-metadata-pages)) [ui, projects, groups, users, addition, hil]
+- A Members page is the direct members only, with separate Groups (staff only) and Users tables; the old "Members → Users" pages redirect to Details, which holds the flat users table ([details](#members-pages-split-groups-and-users)) [ui, projects, groups, membership, clarification, hil]
+- Only staff make a project someone's primary project, through the existing `PATCH /users/{id}`, and that changes no membership ([details](#primary-project-star-stays-staff-only)) [api, ui, users, projects, clarification, hil]
 
 # Detailed
 
@@ -1105,3 +1112,112 @@ Deleting a project used to query its notes after the delete, when the `user_note
 **Impact:** "Why did my primary project become empty" is answered by the project's `row_deleted`, not by an entry on the user.
 
 **Tags:** [audit, schema, omission, autonomous]
+
+
+## Owners manage users, staff manage member groups
+
+**Design says:** Permissions: "Add or remove members" is allowed to staff and owners, members being users and groups alike.
+
+**What was done:** `POST /groups/{id}/members` with a `group_id` is 403 for non-staff; `DELETE /groups/{id}/members/groups/{gid}`, `POST /projects/{id}/groups` and `DELETE /projects/{id}/groups/{gid}` are staff-only. Owners still add and remove users. `GET /groups` gives non-staff only the live groups they administer (`administered=true` is accepted and changes nothing). The UI shows a members page's Groups table, with its picker, to staff only (`MembersTable` `showGroups`). Tests: `test_membership.py` (`test_owner_cannot_add_or_remove_a_group_member`, `test_group_listing_for_an_owner`), `test_projects.py` (`test_pi_and_manager_read_member_groups_but_only_staff_change_them`).
+
+**Decided by:** HIL (user), 2026-12-07: "Update management so that group owners can mutate user membership, and admins can mutate user and group membership. This means we no longer need to reveal group membership to everyone." Claude read the second sentence as dropping the every-group listing for non-staff, since its only use was the add-group picker.
+
+**Why:** Nesting groups changes who can reach what across the system, which is a staff decision.
+
+**Impact:** Supersedes the group half of [PIs and group owners can look up every user and group](#pis-and-group-owners-can-look-up-every-user-and-group) (the user lookup is unchanged) and, for non-staff, the add-group part of [Member groups on every members table](#member-groups-on-every-members-table). Owners keep reading `GET /groups/{id}/direct_members` and `/projects/{id}/groups`; the UI no longer asks for them for non-staff.
+
+**Tags:** [api, ui, groups, membership, permissions, deviation, hil]
+
+## Project sub-groups, collaborations and access groups
+
+**Design says:** Project: a pi group, a managers group that owns the project group, and the project group. Nothing about other groups around a project.
+
+**What was done:** No schema change: the managers group (the project group's owner) links them. In `services/access.py`:
+
+- `project_sub_groups`: every live group that is a member of the project group at any depth, with every path from the project group down (`membership.member_group_paths`). Route `GET /projects/{id}/sub_groups`, project view rule.
+- `project_collaborations`: every live group whose `owner_group_id` is the managers group, except the project group. Sub-groups the managers own are listed too. Route `GET /projects/{id}/collaborations`, project view rule.
+- `project_access_groups`: live groups with a `unix_gid` that contain the project group, a sub-group or a collaboration, directly or not, with the paths down to them. Route `GET /projects/{id}/access_groups`, staff only.
+
+The paths responses are `GroupPathsGet` (`group`, `paths`, `path_names`). The project's Access page (`src/app/projects/access/view.tsx`) shows them as "Project Sub-Groups", "Project Collaborations" and, for staff, "Project Access" (`src/components/ProjectGroupsPanel`). A row links to the group's page for staff, and for others when the group is owned by the managers group, whose effective members (managers and PIs) own it. Only staff create these groups, as every group. Tests: `test_projects.py` `TestProjectGroupClasses`.
+
+**Decided by:** HIL (user), 2026-12-07: a Sub-Group "is a member of the project group and owned by the projects manager group", a Collaboration Group "is not a member of the project group and is owned by the projects manager group", an Access Group "wraps one of the other three groups and has a unix group/gid"; "PIs/managers don't see the Access Groups category, just admins". Answering Claude: "Only staff create groups. List subgroups but I consider the projects members group the project group which is already the main group that shows up for that project so we need not list it twice", and the access table lists "Only ones with a GID".
+
+**Why:** Reading the classes from ownership and membership keeps the data model as it is; a group changes class when staff change its owner or memberships.
+
+**Impact:** Sub-groups are "members at any level", so a staff-owned group nested in a sub-group is listed even though the managers do not own it (its row has no link for them). Three new read routes; `GET /projects/{id}/groups` (direct member groups) stays.
+
+**Tags:** [api, ui, projects, groups, addition, hil]
+
+## What the three project tables leave out
+
+**Design says:** Silent.
+
+**What was done:** Sub-groups leave out the project's pi group, which the design makes a member of the project group, and any group reached only through it. Access groups leave out the project group, its sub-groups and its collaborations themselves, even when one has a GID.
+
+**Decided by:** Autonomous (Claude). The user was not asked.
+
+**Why:** The pi group has its own PIs page, the same reason the user gave for not listing the project group twice. A group already in one of the project's tables would otherwise appear again as wrapping another.
+
+**Impact:** A project group or sub-group that has a unix GID itself is not in the Access table; staff see its GID in the Sub-Groups table's GID column.
+
+**Tags:** [api, projects, groups, clarification, autonomous]
+
+## Groups list names owners and drops the GID
+
+**Design says:** Silent on the list's columns.
+
+**What was done:** `Group.owner_group_name` is a `column_property` (a correlated subquery on the owner's `display_name`), so every `GroupGet` carries it with no extra request. The groups list's Owner cell shows it cut to 10 characters with "…", the full name in a tooltip, linked to the owner. The GID column is gone. Test: `test_groups_name_their_owner`.
+
+**Decided by:** HIL (user), 2026-12-07: "In the Group Table the Owner should have the Group name, elipse after 10 chars." and "Remove Unix GID from Groups table". The column property is Claude's choice.
+
+**Why:** The earlier entry [Group cells show ids, not names](#group-cells-show-ids-not-names) left this open because the rows carried ids only.
+
+**Impact:** Supersedes that entry for the groups list (the audit log still shows ids). `owner_group_name` is read only and cannot be filtered or sorted on.
+
+**Tags:** [api, ui, groups, lists, addition, hil]
+
+## Read-only Details pages and Metadata pages
+
+**Design says:** "The project page keeps its current layout: the standard metadata fields at the top and the members table below."
+
+**What was done:** Projects, groups and users each have a Details page (`ProjectOverview`, `GroupOverview`, `UserOverview`) that every link to them lands on. It shows everything about the record read only, in sections. The edit form that was the Details page is now the Metadata page (`ProjectMetadata`, `GroupMetadata`, `UserMetadata`). Each section heading (`DetailSection`) links to the page that edits that part: Metadata, Members, PIs, Access, Notes, Projects, Groups, Submit Nodes.
+
+- Project: metadata, PIs and members with how each has access, sub-groups, collaborations, and for staff access groups and notes.
+- Group: metadata, users with how each has access, member of, access. A non-staff owner now sees a group's Details page; the Metadata tab and page are staff only.
+- User: Name and NetID on one line, then email, phones, position, primary project, flags, then projects, groups and submit nodes.
+
+**Decided by:** HIL (user), 2026-12-07: "The current details page moves to a new `Metadata` page. We do this for Projects, Groups, Users, etc. The details is a read only place to consume information on that entity. You can click to the other navigation places to go to their respective edit pages. All the entities information should be available on the details page, add clickable headers for fast navigation." Claude chose the sections and the fields in them, read "clickable headers" as headings that link to the edit pages, and left the group's History off its Details page.
+
+**Why:** A read-only landing page shows a record in one place; editing stays on the pages that already do it.
+
+**Impact:** Supersedes [No Details tab for non-staff group administrators](#no-details-tab-for-non-staff-group-administrators): group owners see a read-only Details page, and `/groups/metadata/` sends non-staff to it. Deviates from the design's single project page layout.
+
+**Tags:** [ui, projects, groups, users, addition, hil]
+
+## Members pages split groups and users
+
+**Design says:** "The members view is a table of every user with access through the group."
+
+**What was done:** Members has no sub-pages. The Members page of a project, group or project PIs lists direct members only: a Groups table with an "Add group" form (staff only) above a Users table with an "Add user" form. The flat table of every user and how they have access is on the Details page. `/projects/members/users/` and `/groups/members/users/` redirect to the Details page (`IdRedirect`). The PIs page's direct view now lists direct PIs only; Details lists every PI.
+
+**Decided by:** HIL (user), 2026-12-07: "Now the details page will have the flat users table. So members can just be the current direct page." and "have a separation between added groups and added users. Two tables? Update: Do this. Don't show the groups table if the user is a manager." Claude hid it from every non-staff viewer, since only staff change member groups now, and applied the same split to the PIs page. The user confirmed hiding it from PIs, adding that "managers" means effective members of the managers group, which includes PIs by default; nothing in this change special-cases PIs.
+
+**Why:** Matches who may change what: owners add users, staff add groups.
+
+**Impact:** Supersedes the single mixed table in [Member groups on every members table](#member-groups-on-every-members-table).
+
+**Tags:** [ui, projects, groups, membership, clarification, hil]
+
+## Primary project star stays staff-only
+
+**Design says:** "A user keeps their primary project after removal from that project's group."
+
+**What was done:** Nothing new in the API. The star on a project's Members page, and on a user's Projects page, calls `PATCH /users/{id}` with `primary_project_id`, which only staff may send and which changes no membership. Non-staff see the filled star on the primary project but cannot change it. The Details pages show the star read only.
+
+**Decided by:** HIL (user), 2026-12-07. The feedback asked for a star that would also remove the user from their old primary project, through "a first class api". Asked whether non-staff should be able to do that, the user replied: "Only admins can make a new project someones primary. Also that should not change their membership to the previous group at all. Only update the primary_project on the user record".
+
+**Why:** `PATCH /users/{id}` already does exactly that, audited.
+
+**Impact:** The reviewer who could not set a primary project was most likely not staff; the star is not offered to them.
+
+**Tags:** [api, ui, users, projects, clarification, hil]

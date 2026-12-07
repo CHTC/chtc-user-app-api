@@ -373,13 +373,19 @@ class TestOwnersAdministerGroups:
         assert client.delete(f"/groups/{base_id}/members/users/{people[2]['id']}").status_code == 204
         assert _member_ids(client, base_id) == set()
 
-    def test_owner_can_add_a_group_member(self, owned, make_group, client_as):
+    def test_owner_cannot_add_or_remove_a_group_member(self, owned, make_group, client_as, existing_admin_client):
+        """Owners administer a group's users; only staff add or remove member groups"""
+
         client = client_as(owned['owner'])
         other = make_group()
+        base_id = owned['base']['id']
 
-        response = client.post(f"/groups/{owned['base']['id']}/members", json={"group_id": other['id']})
-        assert response.status_code == 201, response.text
-        assert client.delete(f"/groups/{owned['base']['id']}/members/groups/{other['id']}").status_code == 204
+        assert client.post(f"/groups/{base_id}/members", json={"group_id": other['id']}).status_code == 403
+
+        added = existing_admin_client.post(f"/groups/{base_id}/members", json={"group_id": other['id']})
+        assert added.status_code == 201, added.text
+        assert client.delete(f"/groups/{base_id}/members/groups/{other['id']}").status_code == 403
+        assert existing_admin_client.delete(f"/groups/{base_id}/members/groups/{other['id']}").status_code == 204
 
     def test_owner_cannot_edit_group_metadata(self, owned, client_as):
         """Owning a group means editing its members; its metadata, the description included, is staff only"""
@@ -434,17 +440,22 @@ class TestOwnersAdministerGroups:
         assert client.put(f"/groups/{base_id}", json={"description": "x"}).status_code == 403
 
     def test_group_listing_for_an_owner(self, owned, make_group, client_as):
-        """An owner lists every group (to pick members from) and, with administered=true, only their own"""
+        """An owner lists only the groups they administer, with or without administered=true"""
         client = client_as(owned['owner'])
-        unrelated = make_group()
+        make_group()
 
-        listed = client.get(f"/groups?id=ge.{owned['owners']['id']}&page_size=1000")
-        assert listed.status_code == 200
-        assert {owned['base']['id'], owned['owners']['id'], unrelated['id']} <= {g['id'] for g in listed.json()}
+        for url in ("/groups?page_size=1000", "/groups?administered=true&page_size=1000"):
+            listed = client.get(url)
+            assert listed.status_code == 200
+            assert [g['id'] for g in listed.json()] == [owned['base']['id']], url
 
-        administered = client.get("/groups?administered=true&page_size=1000")
-        assert administered.status_code == 200
-        assert [g['id'] for g in administered.json()] == [owned['base']['id']]
+    def test_groups_name_their_owner(self, owned, existing_admin_client):
+        base = existing_admin_client.get(f"/groups/{owned['base']['id']}").json()
+        assert base['owner_group_id'] == owned['owners']['id']
+        assert base['owner_group_name'] == owned['owners']['display_name']
+
+        owners = existing_admin_client.get(f"/groups/{owned['owners']['id']}").json()
+        assert owners['owner_group_name'] is None
 
     LOOKUP_FIELDS = {"id", "name", "netid", "email1"}
 

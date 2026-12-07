@@ -600,16 +600,19 @@ class TestProjectGroupMemberPermissions:
         assert existing_admin_client.post(f"/groups/{managers['id']}/members", json={"user_id": people["manager"]['id']}).status_code == 201
         return {"clients": {k: client_as(v) for k, v in people.items()}, "project": project, "group": group}
 
-    def test_pi_and_manager_manage_project_groups_but_not_pi_groups(self, roles):
+    def test_pi_and_manager_read_member_groups_but_only_staff_change_them(self, roles, existing_admin_client):
         pid, gid = roles["project"]['id'], roles["group"]['id']
         for role in ("pi", "manager"):
             client = roles["clients"][role]
             assert client.get(f"/projects/{pid}/groups").status_code == 200, role
             assert client.get(f"/projects/{pid}/pi_groups").status_code == 200, role
-            assert client.post(f"/projects/{pid}/groups", json={"group_id": gid}).status_code == 201, role
-            assert client.delete(f"/projects/{pid}/groups/{gid}").status_code == 204, role
-            assert client.post(f"/projects/{pid}/pi_groups", json={"group_id": gid}).status_code == 403, role
-            assert client.delete(f"/projects/{pid}/pi_groups/{gid}").status_code == 403, role
+            for route in ("groups", "pi_groups"):
+                assert client.post(f"/projects/{pid}/{route}", json={"group_id": gid}).status_code == 403, role
+
+        assert existing_admin_client.post(f"/projects/{pid}/groups", json={"group_id": gid}).status_code == 201
+        for role in ("pi", "manager"):
+            assert roles["clients"][role].delete(f"/projects/{pid}/groups/{gid}").status_code == 403, role
+        assert existing_admin_client.delete(f"/projects/{pid}/groups/{gid}").status_code == 204
 
     def test_outsider_is_denied(self, roles):
         pid, gid, outsider = roles["project"]['id'], roles["group"]['id'], roles["clients"]["outsider"]
@@ -617,6 +620,74 @@ class TestProjectGroupMemberPermissions:
             assert outsider.get(f"/projects/{pid}/{route}").status_code == 403
             assert outsider.post(f"/projects/{pid}/{route}", json={"group_id": gid}).status_code == 403
             assert outsider.delete(f"/projects/{pid}/{route}/{gid}").status_code == 403
+
+
+class TestProjectGroupClasses:
+    """Sub-groups, collaborations and access groups, as the project's Access page lists them"""
+
+    @pytest.fixture
+    def layout(self, existing_admin_client, project, groups_of, group_factory, group_member, plain_user_factory, client_as):
+        pi, managers, project_group = groups_of(project)
+
+        def unix_group() -> dict:
+            group = group_factory()
+            allocated = existing_admin_client.post(f"/groups/{group['id']}/unix_gid")
+            assert allocated.status_code == 200, allocated.text
+            return allocated.json()
+
+        sub = group_factory(owner_group_id=managers['id'])
+        group_member(project_group['id'], member_group_id=sub['id'])
+        deep = group_factory()
+        group_member(sub['id'], member_group_id=deep['id'])
+        collab = group_factory(owner_group_id=managers['id'])
+
+        collab_access = unix_group()
+        group_member(collab_access['id'], member_group_id=collab['id'])
+        project_access = unix_group()
+        group_member(project_access['id'], member_group_id=project_group['id'])
+        # Contains a sub-group but is no unix group, so it is not access
+        no_gid = group_factory()
+        group_member(no_gid['id'], member_group_id=sub['id'])
+
+        people = {"pi": plain_user_factory(0), "manager": plain_user_factory(1), "outsider": plain_user_factory(2)}
+        assert existing_admin_client.post(f"/projects/{project['id']}/pis", json={"user_id": people["pi"]['id']}).status_code == 201
+        assert existing_admin_client.post(f"/groups/{managers['id']}/members", json={"user_id": people["manager"]['id']}).status_code == 201
+
+        return {
+            "project": project, "project_group": project_group, "sub": sub, "deep": deep, "collab": collab,
+            "collab_access": collab_access, "project_access": project_access,
+            "clients": {k: client_as(v) for k, v in people.items()},
+        }
+
+    def test_sub_groups_are_members_at_any_depth(self, existing_admin_client, layout):
+        pid, pg, sub, deep = layout["project"]['id'], layout["project_group"], layout["sub"], layout["deep"]
+
+        rows = {row['group']['id']: row for row in existing_admin_client.get(f"/projects/{pid}/sub_groups").json()}
+        assert set(rows) == {sub['id'], deep['id']}
+        assert rows[deep['id']]['paths'] == [[pg['id'], sub['id'], deep['id']]]
+        assert rows[deep['id']]['path_names'] == [[pg['display_name'], sub['display_name'], deep['display_name']]]
+
+    def test_collaborations_are_owned_by_the_managers_but_not_the_project_group(self, existing_admin_client, layout):
+        pid = layout["project"]['id']
+
+        ids = {group['id'] for group in existing_admin_client.get(f"/projects/{pid}/collaborations").json()}
+        assert ids == {layout["sub"]['id'], layout["collab"]['id']}
+
+    def test_access_groups_are_unix_groups_containing_any_of_them(self, existing_admin_client, layout):
+        pid = layout["project"]['id']
+
+        rows = {row['group']['id']: row for row in existing_admin_client.get(f"/projects/{pid}/access_groups").json()}
+        assert set(rows) == {layout["collab_access"]['id'], layout["project_access"]['id']}
+        assert rows[layout["collab_access"]['id']]['paths'] == [[layout["collab_access"]['id'], layout["collab"]['id']]]
+
+    def test_pis_and_managers_see_all_but_access(self, layout):
+        pid, clients = layout["project"]['id'], layout["clients"]
+        for role in ("pi", "manager"):
+            assert clients[role].get(f"/projects/{pid}/sub_groups").status_code == 200, role
+            assert clients[role].get(f"/projects/{pid}/collaborations").status_code == 200, role
+            assert clients[role].get(f"/projects/{pid}/access_groups").status_code == 403, role
+        for route in ("sub_groups", "collaborations", "access_groups"):
+            assert clients["outsider"].get(f"/projects/{pid}/{route}").status_code == 403, route
 
 
 class TestProjectDeletion:

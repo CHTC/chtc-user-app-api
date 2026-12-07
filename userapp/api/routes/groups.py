@@ -50,10 +50,9 @@ async def get_groups(
     is_admin=Depends(is_admin),
     user_token=Depends(get_user_from_cookie),
 ) -> list[GroupGet]:
-    """Staff list every group. A PI or group owner lists every live group too (they pick from it
-    when adding a member group), or with administered=true only the groups they administer. A
-    user who administers nothing gets an empty list. Deleted groups are left out unless staff
-    ask for them."""
+    """Staff list every group. Anyone else lists only the live groups they administer (an empty
+    list when that is none): owners add users, not groups, so they have no need to pick from every
+    group. administered=true is accepted for clients that send it and changes nothing. Deleted groups are left out unless staff ask for them."""
 
     if not is_admin and user_token is None:
         raise HTTPException(status_code=403, detail="User is not an admin")
@@ -66,10 +65,10 @@ async def get_groups(
         if not include_deleted:
             select_stmt = select_stmt.where(GroupTable.deleted_at.is_(None))
     else:
-        select_stmt = select_stmt.where(GroupTable.deleted_at.is_(None))
-        ids = await membership.administrable_group_ids(session, user_token.user_id)
-        if administered or not ids:
-            select_stmt = select_stmt.where(GroupTable.id.in_(ids))
+        select_stmt = select_stmt.where(
+            GroupTable.deleted_at.is_(None),
+            GroupTable.id.in_(await membership.administrable_group_ids(session, user_token.user_id)),
+        )
 
     return await list_select_stmt(
         session, select_stmt, GroupTable, response, filter_query_params, page, page_size,
@@ -215,9 +214,13 @@ async def add_group_member(
     member: GroupMemberPost,
     session=Depends(session_generator),
     can_administer=Depends(check_can_administer_group),
+    is_admin=Depends(is_admin),
     user_token=Depends(get_user_from_cookie),
 ) -> GroupMemberGet:
-    """Add a user or a group as a direct member"""
+    """Add a user or a group as a direct member. Owners add users; only staff add groups."""
+
+    if member.group_id is not None and not is_admin:
+        raise HTTPException(status_code=403, detail="Only staff can add a group as a member")
 
     return await membership.add_member(
         session,
@@ -233,8 +236,10 @@ async def remove_group_user_member(group_id: int, user_id: int, session=Depends(
     await membership.remove_member(session, group_id=group_id, actor_id=_actor_id(user_token), user_id=user_id)
 
 
-@router.delete("/{group_id}/members/groups/{member_id}", status_code=204, dependencies=[Depends(check_can_administer_group)])
+@router.delete("/{group_id}/members/groups/{member_id}", status_code=204, dependencies=[Depends(check_is_admin)])
 async def remove_group_group_member(group_id: int, member_id: int, session=Depends(session_generator), user_token=Depends(get_user_from_cookie)) -> None:
+    """Staff only: owners administer a group's users, not its member groups"""
+
     await membership.remove_member(session, group_id=group_id, actor_id=_actor_id(user_token), member_group_id=member_id)
 
 

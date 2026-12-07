@@ -3,7 +3,8 @@ from typing import List, Optional
 from sqlalchemy import BigInteger, CheckConstraint, Column, Integer, String, Boolean, Text, TIMESTAMP, ForeignKey, \
     UniqueConstraint, func, VARCHAR, \
     Table, Index, null
-from sqlalchemy.orm import Mapped, relationship
+from sqlalchemy import select
+from sqlalchemy.orm import Mapped, relationship, column_property
 from sqlalchemy import Enum as SQLEnum
 from sqlalchemy.dialects.postgresql import JSONB, ARRAY
 
@@ -41,6 +42,17 @@ class Group(Base):
     deleted_at = Column(TIMESTAMP)
     created_at = Column(TIMESTAMP, nullable=False, server_default=func.now())
     updated_at = Column(TIMESTAMP, nullable=False, server_default=func.now(), onupdate=func.now())
+
+
+# The owner group's display_name, loaded with every group so lists can name owners without a
+# lookup per row. Defined after the class because it refers to the table itself.
+_owner_groups = Group.__table__.alias("owner_groups")
+Group.owner_group_name = column_property(
+    select(_owner_groups.c.display_name)
+    .where(_owner_groups.c.id == Group.__table__.c.owner_group_id)
+    .correlate_except(_owner_groups)
+    .scalar_subquery()
+)
 
 
 class GroupMember(Base):

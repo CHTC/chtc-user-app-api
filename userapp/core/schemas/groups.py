@@ -85,6 +85,8 @@ class GroupGet(BaseModel):
     display_name: str
     unix_gid: Optional[int] = Field(default=None)
     owner_group_id: Optional[int] = Field(default=None)
+    # The owner group's display_name, so a list of groups can name each owner without a lookup
+    owner_group_name: Optional[str] = Field(default=None)
     description: Optional[str] = Field(default=None)
     managed_by: EntityManagerEnum
     deleted_at: Optional[datetime] = Field(default=None)
@@ -128,3 +130,12 @@ class GroupMemberOfGet(BaseModel):
 
     group: GroupGet
     paths: list[list[int]]
+
+
+class GroupPathsGet(BaseModel):
+    """A group related to a project's group, every path that relates them (group ids, from the
+    containing group down) and the display names along each path"""
+
+    group: GroupGet
+    paths: list[list[int]]
+    path_names: list[list[str]]

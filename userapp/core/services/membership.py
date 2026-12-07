@@ -157,6 +157,23 @@ _MEMBER_OF_PATHS_SQL = """
 """
 
 
+# Every path from :gid down to a group below it, as [:gid, ..., descendant]
+_MEMBER_GROUP_PATHS_SQL = """
+    WITH RECURSIVE d(id, path) AS (
+        SELECT gm.member_group_id, ARRAY[gm.group_id, gm.member_group_id]
+        FROM group_members gm
+        WHERE gm.group_id = :gid AND gm.member_group_id IS NOT NULL
+        UNION ALL
+        SELECT gm.member_group_id, d.path || gm.member_group_id
+        FROM d
+        JOIN group_members gm ON gm.group_id = d.id
+        WHERE gm.member_group_id IS NOT NULL
+          AND NOT gm.member_group_id = ANY(d.path)
+    )
+    SELECT id, path FROM d ORDER BY id, cardinality(path), path
+"""
+
+
 async def lock_membership(session: AsyncSession) -> None:
     await session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": EFFECTIVE_MEMBERSHIP_LOCK_KEY})
 
@@ -190,6 +207,16 @@ async def member_of_paths(session: AsyncSession, group_id: int) -> dict[int, lis
     paths: dict[int, list[list[int]]] = {}
     for ancestor_id, path in result.all():
         paths.setdefault(ancestor_id, []).append(list(path))
+    return paths
+
+
+async def member_group_paths(session: AsyncSession, group_id: int) -> dict[int, list[list[int]]]:
+    """Groups below group_id mapped to every path down to them, shortest first, each starting at group_id"""
+
+    result = await session.execute(text(_MEMBER_GROUP_PATHS_SQL), {"gid": group_id})
+    paths: dict[int, list[list[int]]] = {}
+    for descendant_id, path in result.all():
+        paths.setdefault(descendant_id, []).append(list(path))
     return paths
 
 

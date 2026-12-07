@@ -12,13 +12,14 @@ from userapp.api.util import list_endpoint, get_one_endpoint, create_one_endpoin
 from userapp.core.schemas.projects import ProjectGet, ProjectGetFull, ProjectPost, ProjectPatch
 from userapp.api.load_options import project_load_options
 from userapp.core.schemas.user_project import UserProjectPost, ProjectPiPost, ProjectGroupMemberPost
-from userapp.core.schemas.groups import GroupMemberGet
+from userapp.core.schemas.groups import GroupGet, GroupMemberGet, GroupPathsGet
 from userapp.core.schemas.note import NoteGet, NoteTableSchema, NotePost, NoteGetFull
 from userapp.core.schemas.general import JoinedProjectView as JoinedProjectViewSchema, \
     GroupMembersView as GroupMembersViewSchema, JoinedProjectLookupView, GroupMembersLookupView
 from userapp.core.models.tables import Project as ProjectTable, Note as NoteTable, UserNote, GroupEffectiveMember, \
     GroupMember
 from userapp.core.services import membership
+from userapp.core.services.access import project_sub_groups, project_collaborations, project_access_groups
 from userapp.core.models.views import JoinedProjectView as JoinedProjectViewTable, \
     GroupMembersView as GroupMembersViewTable
 from userapp.core.schemas.users import UserGet, UserLookupGet
@@ -304,9 +305,9 @@ async def get_project_groups(project_id: int, response: Response, page: int = 0,
     return await _direct_group_members(session, project_id, "project_group_id", response, filter_query_params, page, page_size)
 
 
-@router.post("/{project_id}/groups", status_code=201, dependencies=[Depends(check_can_administer_project_members)])
+@router.post("/{project_id}/groups", status_code=201, dependencies=staff_only)
 async def add_group_to_project(project_id: int, member: ProjectGroupMemberPost, session=Depends(session_generator), user_token=Depends(get_user_from_cookie)) -> GroupMemberGet:
-    """Add a group to the project's project group; its effective members gain the project's access"""
+    """Staff only: add a group to the project's project group; its effective members gain the project's access"""
 
     return await membership.add_member(
         session,
@@ -316,7 +317,7 @@ async def add_group_to_project(project_id: int, member: ProjectGroupMemberPost, 
     )
 
 
-@router.delete("/{project_id}/groups/{member_id}", status_code=204, dependencies=[Depends(check_can_administer_project_members)])
+@router.delete("/{project_id}/groups/{member_id}", status_code=204, dependencies=staff_only)
 async def remove_group_from_project(project_id: int, member_id: int, session=Depends(session_generator), user_token=Depends(get_user_from_cookie)) -> None:
     await membership.remove_member(
         session,
@@ -353,6 +354,30 @@ async def remove_pi_group_from_project(project_id: int, member_id: int, session=
         actor_id=_actor_id(user_token),
         member_group_id=member_id,
     )
+
+
+@router.get("/{project_id}/sub_groups", dependencies=[Depends(check_can_view_project)])
+async def get_project_sub_groups(project_id: int, session=Depends(session_generator)) -> list[GroupPathsGet]:
+    """Sub-groups: every group that is a member of the project group, at any depth, with the
+    paths from the project group down to it"""
+
+    return await project_sub_groups(session, await _get_project_or_404(session, project_id))
+
+
+@router.get("/{project_id}/collaborations", dependencies=[Depends(check_can_view_project)])
+async def get_project_collaborations(project_id: int, session=Depends(session_generator)) -> list[GroupGet]:
+    """Every group the project's managers group owns except the project group: the sub-groups
+    and the collaboration groups, which the managers own but which are not in the project group"""
+
+    return await project_collaborations(session, await _get_project_or_404(session, project_id))
+
+
+@router.get("/{project_id}/access_groups", dependencies=staff_only)
+async def get_project_access_groups(project_id: int, session=Depends(session_generator)) -> list[GroupPathsGet]:
+    """Staff only: the unix groups that contain the project group, a sub-group or a collaboration,
+    directly or not, with the paths from each down to the project's group"""
+
+    return await project_access_groups(session, await _get_project_or_404(session, project_id))
 
 
 @router.get("/{project_id}/notes", dependencies=staff_only)
