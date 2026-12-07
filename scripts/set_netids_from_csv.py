@@ -115,7 +115,7 @@ def plan(client: httpx.Client, rows: list[tuple[int, str]]):
         batch = ",".join(netids[start:start + 50])
         response = client.get("/users", params={"netid": f"in.({batch})", "page_size": 1000})
         if response.status_code in (401, 403):
-            raise SystemExit(f"ERROR: token rejected ({_error(response)}); check USERAPP_API_TOKEN and its permissions")
+            raise SystemExit(f"ERROR: token rejected ({_error(response)}); check USERAPP_API_TOKEN in .env and its permissions")
         if response.status_code != 200:
             raise SystemExit(f"ERROR: could not look up existing netids, {_error(response)}")
         holders.update({user["netid"].strip().lower(): user["id"] for user in response.json()})
@@ -128,7 +128,7 @@ def plan(client: httpx.Client, rows: list[tuple[int, str]]):
 
         response = client.get(f"/users/{user_id}")
         if response.status_code in (401, 403):
-            raise SystemExit(f"ERROR: token rejected ({_error(response)}); check USERAPP_API_TOKEN and its permissions")
+            raise SystemExit(f"ERROR: token rejected ({_error(response)}); check USERAPP_API_TOKEN in .env and its permissions")
         if response.status_code == 404:
             errors.append(f"user {user_id}: no such user")
             continue
