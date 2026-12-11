@@ -38,7 +38,7 @@ class UserTableSchema(BaseModel):
 class UserGet(BaseModel):
     model_config = ConfigDict(extra='ignore')
 
-    id: Optional[int] = Field(default=None)
+    id: int
     name: str
     username: Optional[str] = Field(default=None)
     email1: Optional[EmailStr] = Field(default=None)

@@ -12,8 +12,9 @@ class SubmitNodeTableSchema(BaseModel):
     group_id: Optional[int] = Field(default=None)
 
 class SubmitNodeGet(SubmitNodeTableSchema):
-    """Exact same as SubmitNodeTableSchema for now, but kept separate for future changes"""
-    pass
+    """SubmitNodeTableSchema as returned: stored submit nodes always have an id"""
+
+    id: int
 
 class SubmitNodePost(BaseModel):
     name: str

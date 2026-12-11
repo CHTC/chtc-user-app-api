@@ -28,7 +28,7 @@ class ProjectTableSchema(BaseModel):
     fos_id: Optional[str] = Field(default=None)
 
 class CollegeAndDepartmentGet(BaseModel):
-    id: Optional[int] = Field(default=None)
+    id: int
     college: Optional[str] = Field(default=None)
     department: Optional[str] = Field(default=None)
 
@@ -41,6 +41,8 @@ class FieldsOfScienceGet(BaseModel):
 
 class ProjectGet(ProjectTableSchema):
 
+    # Optional on the table schema, which is also used to insert rows, but every stored project has one
+    id: int
     staff1: Optional["UserGet"] = Field(default=None, validation_alias='staff1_user')
     staff2: Optional["UserGet"] = Field(default=None, validation_alias='staff2_user')
 
