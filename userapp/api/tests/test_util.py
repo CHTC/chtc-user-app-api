@@ -89,7 +89,8 @@ class TestListing:
 
         data = response.json()
 
-        names = [g['name'] for g in data]
+        # name is the unix_name, which groups that are not unix groups lack; NULLs sort last
+        names = [g['name'] for g in data if g['name'] is not None]
 
         assert names == sorted(names, key=lambda x: x.lower()), "Ordering by name ascending did not return the expected results"
 
@@ -136,7 +137,7 @@ class TestUpdateOne:
 
         # Now, update the single group by ID
         update_data = {
-            "name": f"updated-group-{random.randint(1000, 9999)}"
+            "unix_name": f"updated-group-{random.randint(1000, 9999)}"
         }
 
         response = client.put(f"/groups/{group_id}", json=update_data)
@@ -146,7 +147,8 @@ class TestUpdateOne:
         updated_group_data = response.json()
 
         assert updated_group_data['id'] == group_id, "The returned group ID does not match the requested ID"
-        assert updated_group_data['name'] == update_data['name'], "The group name was not updated correctly"
+        assert updated_group_data['unix_name'] == update_data['unix_name'], "The group name was not updated correctly"
+        assert updated_group_data['name'] == update_data['unix_name'], "name repeats unix_name"
 
 
 class TestFormatEscapedTemplate:
