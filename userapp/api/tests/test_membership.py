@@ -691,7 +691,8 @@ class TestSoftDelete:
     def test_delete_clears_access_references(self, existing_admin_client, web, project):
         victim_id = web['victim']['id']
         submit_node = existing_admin_client.post("/submit_nodes", json={"name": f"sn-{random.randint(0, 10**7)}", "group_id": victim_id}).json()
-        assert existing_admin_client.put(f"/projects/{project['id']}", json={"pi_group_id": victim_id}).status_code == 200
+        # The API never repoints a project's groups
+        _sql("UPDATE projects SET pi_group_id = :g WHERE id = :p", commit=True, g=victim_id, p=project['id'])
 
         try:
             assert existing_admin_client.delete(f"/groups/{victim_id}").status_code == 204

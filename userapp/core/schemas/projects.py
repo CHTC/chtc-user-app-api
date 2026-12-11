@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Optional
 
-from pydantic import HttpUrl, field_serializer, ConfigDict, Field
+from pydantic import HttpUrl, field_serializer, ConfigDict, Field, model_validator
 
 from userapp.core.schemas.general import BaseModel
 
@@ -80,13 +80,14 @@ class ProjectPost(BaseModel):
     def serialize_url(self, url):
         return str(url) if url is not None else None
 
+# A project keeps the pi and project groups it was created with
+IMMUTABLE_PROJECT_FIELDS = ("pi_group_id", "project_group_id")
+
 class ProjectPatch(BaseModel):
 
     name: Optional[str] = Field(default=None)
     display_name: Optional[str] = Field(default=None)
     description: Optional[str] = Field(default=None)
-    pi_group_id: Optional[int] = Field(default=None)
-    project_group_id: Optional[int] = Field(default=None)
     staff1: Optional[int] = Field(default=None)
     staff2: Optional[int] = Field(default=None)
     status: Optional[str] = Field(default=None)
@@ -97,6 +98,14 @@ class ProjectPatch(BaseModel):
     fos_id: Optional[str] = Field(default=None)
     ticket: Optional[int] = Field(default=None)
     last_contact: Optional[datetime] = Field(default=None)
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_group_changes(cls, values):
+        # Rejected rather than ignored, so a caller is not told a change it asked for was made
+        if isinstance(values, dict) and (sent := [f for f in IMMUTABLE_PROJECT_FIELDS if f in values]):
+            raise ValueError(f"A project's groups cannot be changed: {sent}")
+        return values
 
     @field_serializer('url')
     def serialize_url(self, url):

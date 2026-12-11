@@ -5,7 +5,7 @@ import pytest
 from pydantic import ValidationError
 
 from userapp.api.tests.fake_data import user_data_f
-from userapp.api.tests.conftest import db_rows, audit_rows
+from userapp.api.tests.conftest import db_rows, audit_rows, clear_project_groups
 from userapp.core.schemas.general import JoinedProjectView
 from userapp.core.schemas.users import UserGet, UserPost
 
@@ -666,7 +666,7 @@ class TestPrimaryProjectOnUsers:
         assert existing_admin_client.post("/users", json=user_data_f(0, 999999999)).status_code == 404
 
     def test_create_with_project_lacking_a_project_group(self, existing_admin_client: Client, project: dict):
-        existing_admin_client.put(f"/projects/{project['id']}", json={"project_group_id": None})
+        clear_project_groups(project['id'], "project_group_id")
         assert existing_admin_client.post("/users", json=user_data_f(0, project["id"])).status_code == 400
 
     def test_patch_changes_primary_project_without_membership_and_audits(self, existing_admin_client: Client, project: dict, plain_user_factory):

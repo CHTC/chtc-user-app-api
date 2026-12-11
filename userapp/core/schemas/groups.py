@@ -12,9 +12,9 @@ def unix_name_validator(name: str) -> str:
     if name is None:
         return name
 
-    if not re.fullmatch(r'[a-zA-Z0-9_-]*', name):
+    if not re.fullmatch(r'[a-zA-Z_][a-zA-Z0-9_-]*', name):
         raise ValueError(
-            "unix_name must be a valid identifier (alphanumeric and underscores only, cannot start with a digit).")
+            "unix_name must start with a letter or underscore and contain only letters, digits, underscores and hyphens.")
     if len(name) > 32:
         raise ValueError("unix_name must be at most 32 characters long.")
     return name
@@ -59,6 +59,24 @@ class GroupPost(BaseModel):
     owner_group_id: Optional[int] = Field(default=None)
     # "owners" / "owners_and_managers" also create the administrator groups that own the new group
     administration: Literal["none", "owners", "owners_and_managers"] = "none"
+
+    @model_validator(mode="after")
+    def check_unix_gid_has_unix_name(self):
+        if self.unix_gid is not None and self.unix_name is None:
+            raise ValueError("A group with a unix_gid needs a unix_name.")
+        return self
+
+
+class ProjectGroupPost(BaseModel):
+    """Body of POST /projects/{id}/sub_groups and /collaborations. The project's managers group
+    owns the new group; user_ids and group_ids become its first direct members."""
+
+    display_name: Annotated[str, AfterValidator(display_name_validator)]
+    unix_name: Annotated[Optional[str], AfterValidator(unix_name_validator)] = Field(default=None)
+    unix_gid: Optional[int] = Field(default=None)
+    description: Optional[str] = Field(default=None)
+    user_ids: list[int] = Field(default_factory=list)
+    group_ids: list[int] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def check_unix_gid_has_unix_name(self):
@@ -139,3 +157,13 @@ class GroupPathsGet(BaseModel):
     group: GroupGet
     paths: list[list[int]]
     path_names: list[list[str]]
+
+
+class GroupUserRemovalGet(BaseModel):
+    """Result of removing a user from a group and the groups in it"""
+
+    removed_from: list[GroupGet]
+    # How the user still reaches the group, through memberships the caller could not remove;
+    # empty when the user is no longer a member at all
+    remaining_paths: list[list[int]] = Field(default_factory=list)
+    remaining_path_names: list[list[str]] = Field(default_factory=list)

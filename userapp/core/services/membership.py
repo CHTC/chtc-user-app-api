@@ -350,6 +350,45 @@ async def remove_member(
         await session.execute(text(_REMOVE_GROUP_EDGE_SQL), {"gid": group_id, "mid": member_group_id})
 
 
+async def remove_user_from_group_tree(
+    session: AsyncSession,
+    *,
+    group_id: int,
+    user_id: int,
+    actor_id: int | None,
+    is_staff: bool,
+) -> list[Group]:
+    """Removes the user's direct membership of the group and of every group below it, at any depth,
+    that the caller administers (staff administer all of them). Returns the groups the user was
+    removed from. Memberships in groups the caller does not administer stay."""
+
+    await lock_membership(session)
+    await get_live_group(session, group_id)
+
+    tree = {group_id} | await descendant_group_ids(session, group_id)
+    rows = (await session.execute(
+        select(Group).join(GroupMember, GroupMember.group_id == Group.id).where(
+            GroupMember.member_user_id == user_id,
+            GroupMember.group_id.in_(tree),
+            Group.deleted_at.is_(None),
+        ).order_by(Group.display_name, Group.id)
+    )).scalars().all()
+    if not rows:
+        raise HTTPException(status_code=404, detail="User is not a direct member of this group or any group in it")
+
+    removable = [group for group in rows if is_staff or await is_group_administrator(session, actor_id, group.id)]
+    if not removable:
+        raise HTTPException(
+            status_code=403,
+            detail="User is only a direct member of groups you do not administer: "
+                   + ", ".join(group.display_name for group in rows),
+        )
+
+    for group in removable:
+        await remove_member(session, group_id=group.id, actor_id=actor_id, user_id=user_id)
+    return removable
+
+
 async def set_owner_group(
     session: AsyncSession,
     *,

@@ -1,9 +1,13 @@
 """What a group grants access to"""
+from typing import Literal
+
+from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from userapp.core.models.tables import Group, Project, SubmitNode
-from userapp.core.services.membership import ancestor_group_ids, member_group_paths, member_of_paths
+from userapp.core.models.tables import Group, GroupMember, Project, SubmitNode
+from userapp.core.services.membership import ancestor_group_ids, member_group_paths, member_of_paths, \
+    add_member, create_group, get_live_group, lock_membership, set_owner_group
 
 
 async def group_access(session: AsyncSession, group_id: int) -> dict:
@@ -87,19 +91,94 @@ async def project_managers_group_id(session: AsyncSession, project: Project) -> 
 
 
 async def project_collaborations(session: AsyncSession, project: Project) -> list[Group]:
-    """Every live group the project's managers group owns, except the project group itself: the
-    sub-groups and the collaboration groups (owned by the managers but not in the project group)"""
+    """Every live group the project's managers group owns that is neither the project group nor
+    one of its sub-groups"""
 
     managers_id = await project_managers_group_id(session, project)
     if managers_id is None:
         return []
-    return list((await session.execute(
+    owned = (await session.execute(
         select(Group).where(
             Group.owner_group_id == managers_id,
             Group.id != project.project_group_id,
             Group.deleted_at.is_(None),
         ).order_by(Group.display_name, Group.id)
-    )).scalars())
+    )).scalars().all()
+    in_project = set(await member_group_paths(session, project.project_group_id))
+    return [group for group in owned if group.id not in in_project]
+
+
+async def create_project_group(
+    session: AsyncSession,
+    *,
+    project: Project,
+    role: Literal["sub_group", "collaboration"],
+    actor_id: int | None,
+    display_name: str,
+    unix_name: str | None = None,
+    unix_gid: int | None = None,
+    description: str | None = None,
+    user_ids: list[int] = (),
+    group_ids: list[int] = (),
+) -> Group:
+    """Creates a group owned by the project's managers group. A sub-group also becomes a member of
+    the project group; a collaboration does not. user_ids and group_ids become direct members."""
+
+    managers_id = await project_managers_group_id(session, project)
+    if managers_id is None:
+        raise HTTPException(status_code=400, detail=f"Project {project.id} has no project group with a managers group")
+
+    group = await create_group(
+        session, actor_id=actor_id, display_name=display_name, unix_name=unix_name, unix_gid=unix_gid,
+        description=description, owner_group_id=managers_id,
+        created_for={"entity": "project", "entity_id": project.id, "role": role},
+    )
+    if role == "sub_group":
+        await add_member(session, group_id=project.project_group_id, actor_id=actor_id, member_group_id=group.id)
+    for user_id in dict.fromkeys(user_ids):
+        await add_member(session, group_id=group.id, actor_id=actor_id, user_id=user_id)
+    for member_group_id in dict.fromkeys(group_ids):
+        await add_member(session, group_id=group.id, actor_id=actor_id, member_group_id=member_group_id)
+
+    await session.refresh(group)
+    return group
+
+
+
+async def adopt_project_group(
+    session: AsyncSession,
+    *,
+    project: Project,
+    group_id: int,
+    role: Literal["sub_group", "collaboration"],
+    actor_id: int | None,
+) -> Group:
+    """Makes an existing group with no owner part of the project: the managers group becomes its
+    owner, and a sub-group also becomes a direct member of the project group. A group already in
+    the project group cannot become a collaboration, since that makes it a sub-group."""
+
+    managers_id = await project_managers_group_id(session, project)
+    if managers_id is None:
+        raise HTTPException(status_code=400, detail=f"Project {project.id} has no project group with a managers group")
+
+    await lock_membership(session)
+    group = await get_live_group(session, group_id)
+    if group.owner_group_id is not None:
+        raise HTTPException(status_code=409, detail=f"Group {group_id} already has an owner group ({group.owner_group_id})")
+
+    if role == "sub_group":
+        direct = await session.scalar(select(GroupMember.id).where(
+            GroupMember.group_id == project.project_group_id, GroupMember.member_group_id == group_id,
+        ))
+        if direct is None:
+            await add_member(session, group_id=project.project_group_id, actor_id=actor_id, member_group_id=group_id)
+    elif group_id in await member_group_paths(session, project.project_group_id):
+        raise HTTPException(
+            status_code=400, detail=f"Group {group_id} is in the project group, so it can only be a sub-group",
+        )
+
+    # Checks for an ownership loop, e.g. the project's pi group, which owns the managers group
+    return await set_owner_group(session, group_id=group_id, owner_group_id=managers_id, actor_id=actor_id)
 
 
 async def project_access_groups(session: AsyncSession, project: Project) -> list[dict]:

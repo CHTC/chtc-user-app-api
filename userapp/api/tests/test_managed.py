@@ -10,7 +10,7 @@ parametrized over the two managers to avoid duplicate code.
 """
 import pytest
 
-from userapp.api.tests.conftest import audit_rows
+from userapp.api.tests.conftest import audit_rows, clear_project_groups
 from userapp.core.models.enum import EntityManagerEnum
 
 # ---------------------------------------------------------------------------
@@ -200,7 +200,7 @@ class TestManagedProjectSync:
     def test_project_without_a_project_group_returns_404(
         self, existing_admin_client, project, manager_prefix, manager_enum
     ):
-        existing_admin_client.put(f"/projects/{project['id']}", json={"project_group_id": None})
+        clear_project_groups(project['id'], "project_group_id")
         assert existing_admin_client.put(project_url(manager_prefix, project["id"]), json=[]).status_code == 404
 
     def test_role_is_no_longer_accepted(self, existing_admin_client, project, user_factory, manager_prefix, manager_enum):

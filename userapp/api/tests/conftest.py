@@ -80,6 +80,25 @@ def db_rows(sql: str, **params) -> list[dict]:
     return asyncio.run(run())
 
 
+def clear_project_groups(project_id: int, *columns: str) -> None:
+    """Sets a project's group pointers to NULL, as a project from before user management would
+    have them. The API never changes them, so tests set this up in the database."""
+
+    assert set(columns) <= {"pi_group_id", "project_group_id"}
+
+    async def run():
+        engine = await connect_engine(_seed_db_url())
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(f"UPDATE projects SET {', '.join(f'{c} = NULL' for c in columns)} WHERE id = :p"), {"p": project_id}
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
 _audit_mark = 0
 
 

@@ -3,7 +3,7 @@ import random
 import pytest
 
 from userapp.core.models.enum import EntityManagerEnum
-from userapp.api.tests.conftest import audit_rows
+from userapp.api.tests.conftest import audit_rows, clear_project_groups
 from userapp.api.tests.fake_data import project_data_f
 
 
@@ -318,17 +318,17 @@ class TestProjectPermissions:
         assert response.json()['description'] == "Edited by a PI"
 
         for field, value in (
-            ("pi_group_id", None), ("project_group_id", None), ("accounting_group", "other"),
+            ("accounting_group", "other"),
             ("staff1", None), ("staff2", None), ("ticket", 4242), ("ticket", None),
         ):
             denied = pi_client.put(f"/projects/{project['id']}", json={field: value})
             assert denied.status_code == 403, f"A PI must not change {field}: {denied.text}"
 
         unchanged = existing_admin_client.get(f"/projects/{project['id']}").json()
-        assert unchanged['pi_group_id'] == project['pi_group_id'] and unchanged['accounting_group'] == project['accounting_group']
+        assert unchanged['accounting_group'] == project['accounting_group']
         assert unchanged['ticket'] == project['ticket']
 
-        # Staff may change the pointers and the ticket
+        # Staff may change the accounting group and the ticket
         assert existing_admin_client.put(f"/projects/{project['id']}", json={"accounting_group": "staff-set"}).status_code == 200
         assert existing_admin_client.put(f"/projects/{project['id']}", json={"ticket": 4242}).json()['ticket'] == 4242
 
@@ -348,8 +348,17 @@ class TestProjectPermissions:
         existing_admin_client.put(f"/projects/{project['id']}", json={"description": "Audited"})
         assert len(_audit("projects", project['id'])) == before + 1
 
-    def test_staff_pointer_change_must_name_a_live_group(self, existing_admin_client, roles):
-        assert existing_admin_client.put(f"/projects/{roles['project']['id']}", json={"pi_group_id": 999999999}).status_code == 404
+    def test_groups_cannot_be_changed(self, existing_admin_client, roles, group):
+        project = roles["project"]
+        for client in (existing_admin_client, roles["clients"]["pi"]):
+            for field in ("pi_group_id", "project_group_id"):
+                for value in (None, group['id'], project[field]):
+                    response = client.put(f"/projects/{project['id']}", json={"description": "Not applied", field: value})
+                    assert response.status_code == 422, f"{field}={value}: {response.text}"
+
+        unchanged = existing_admin_client.get(f"/projects/{project['id']}").json()
+        assert (unchanged['pi_group_id'], unchanged['project_group_id']) == (project['pi_group_id'], project['project_group_id'])
+        assert unchanged['description'] == project['description'], "A rejected PUT changes nothing"
 
     def test_manager_adds_and_removes_members_but_cannot_edit(self, existing_admin_client, roles):
         project, manager, target = roles["project"], roles["clients"]["manager"], roles["users"]["target"]
@@ -505,7 +514,7 @@ class TestProjectMembers:
 
     def test_project_without_a_project_group(self, existing_admin_client, project, plain_user_factory):
         member = plain_user_factory(0)
-        assert existing_admin_client.put(f"/projects/{project['id']}", json={"project_group_id": None}).status_code == 200
+        clear_project_groups(project['id'], "project_group_id")
         assert existing_admin_client.post(f"/projects/{project['id']}/users", json={"user_id": member['id']}).status_code == 400
         assert existing_admin_client.get(f"/projects/{project['id']}/users").json() == []
 
@@ -598,7 +607,7 @@ class TestProjectGroupMembers:
 
     def test_project_without_groups(self, existing_admin_client, project, group):
         pid = project['id']
-        assert existing_admin_client.put(f"/projects/{pid}", json={"project_group_id": None, "pi_group_id": None}).status_code == 200
+        clear_project_groups(pid, "project_group_id", "pi_group_id")
         for route in ("groups", "pi_groups"):
             assert existing_admin_client.get(f"/projects/{pid}/{route}").json() == []
             assert existing_admin_client.post(f"/projects/{pid}/{route}", json={"group_id": group['id']}).status_code == 400
@@ -695,7 +704,7 @@ class TestProjectGroupClasses:
         pid = layout["project"]['id']
 
         ids = {group['id'] for group in existing_admin_client.get(f"/projects/{pid}/collaborations").json()}
-        assert ids == {layout["sub"]['id'], layout["collab"]['id']}
+        assert ids == {layout["collab"]['id']}, "A sub-group the managers own is not a collaboration"
 
     def test_access_groups_are_unix_groups_containing_any_of_them(self, existing_admin_client, layout):
         pid = layout["project"]['id']
@@ -712,6 +721,189 @@ class TestProjectGroupClasses:
             assert clients[role].get(f"/projects/{pid}/access_groups").status_code == 403, role
         for route in ("sub_groups", "collaborations", "access_groups"):
             assert clients["outsider"].get(f"/projects/{pid}/{route}").status_code == 403, route
+
+    @pytest.mark.parametrize("route", ["sub_groups", "collaborations"])
+    def test_create_with_initial_members(self, existing_admin_client, project, groups_of, group, plain_user_factory, route):
+        _, managers, project_group = groups_of(project)
+        users = [plain_user_factory(0), plain_user_factory(1)]
+
+        response = existing_admin_client.post(f"/projects/{project['id']}/{route}", json={
+            "display_name": f"{route} {random.randint(0, 10**9)}", "description": "Made for the project",
+            "user_ids": [u['id'] for u in users] + [users[0]['id']], "group_ids": [group['id']],
+        })
+        assert response.status_code == 201, response.text
+        created = response.json()
+        assert created['owner_group_id'] == managers['id'] and created['description'] == "Made for the project"
+
+        assert set(_direct(existing_admin_client, created['id'])) == {("user", u['id']) for u in users} | {("group", group['id'])}, \
+            "A repeated id is added once"
+
+        sub_groups = {row['group']['id'] for row in existing_admin_client.get(f"/projects/{project['id']}/sub_groups").json()}
+        collaborations = {g['id'] for g in existing_admin_client.get(f"/projects/{project['id']}/collaborations").json()}
+        if route == "sub_groups":
+            assert created['id'] in sub_groups and created['id'] not in collaborations
+            # Its members reach the project group through it
+            members = {m['user_id'] for m in existing_admin_client.get(f"/groups/{project_group['id']}/members").json()}
+            assert {u['id'] for u in users} <= members
+        else:
+            assert created['id'] in collaborations and created['id'] not in sub_groups
+
+        [entry] = audit_rows("action = 'group_created' AND group_id = :g", g=created['id'])
+        assert entry['details']['created_for'] == {"entity": "project", "entity_id": project['id'], "role": route.removesuffix("s")}
+
+    @pytest.mark.parametrize("route", ["sub_groups", "collaborations"])
+    def test_create_without_members(self, existing_admin_client, project, route):
+        response = existing_admin_client.post(f"/projects/{project['id']}/{route}", json={"display_name": "Empty"})
+        assert response.status_code == 201, response.text
+        assert existing_admin_client.get(f"/groups/{response.json()['id']}/direct_members").json() == []
+
+    @pytest.mark.parametrize("route", ["sub_groups", "collaborations"])
+    def test_create_is_all_or_nothing(self, existing_admin_client, project, route):
+        name = f"Doomed {random.randint(0, 10**9)}"
+        response = existing_admin_client.post(f"/projects/{project['id']}/{route}", json={"display_name": name, "user_ids": [999999999]})
+        assert response.status_code == 404, response.text
+        assert existing_admin_client.get(f"/groups?display_name=eq.{name}").json() == []
+
+    def test_sub_group_cannot_contain_the_project_group(self, existing_admin_client, project):
+        response = existing_admin_client.post(f"/projects/{project['id']}/sub_groups", json={
+            "display_name": "Loop", "group_ids": [project['project_group_id']],
+        })
+        assert response.status_code == 400, response.text
+
+    @pytest.mark.parametrize("route", ["sub_groups", "collaborations"])
+    def test_only_staff_create(self, layout, route):
+        pid = layout["project"]['id']
+        for role in ("pi", "manager", "outsider"):
+            assert layout["clients"][role].post(f"/projects/{pid}/{route}", json={"display_name": "No"}).status_code == 403, role
+
+    def test_project_without_groups_cannot_have_them(self, existing_admin_client, project):
+        clear_project_groups(project['id'], "project_group_id")
+        for route in ("sub_groups", "collaborations"):
+            assert existing_admin_client.post(f"/projects/{project['id']}/{route}", json={"display_name": "No"}).status_code == 400
+
+    def test_existing_group_becomes_a_sub_group(self, existing_admin_client, project, groups_of, group, group_member, plain_user_factory):
+        _, managers, project_group = groups_of(project)
+        user = plain_user_factory(0)
+        group_member(group['id'], user_id=user['id'])
+
+        response = existing_admin_client.put(f"/projects/{project['id']}/sub_groups/{group['id']}")
+        assert response.status_code == 200, response.text
+        assert response.json()['owner_group_id'] == managers['id']
+
+        assert group['id'] in {row['group']['id'] for row in existing_admin_client.get(f"/projects/{project['id']}/sub_groups").json()}
+        assert user['id'] in {m['user_id'] for m in existing_admin_client.get(f"/groups/{project_group['id']}/members").json()}
+        assert [r['action'] for r in audit_rows("group_id = :g AND action = 'owner_group_changed'", g=group['id'])] == ['owner_group_changed']
+
+    def test_direct_member_without_an_owner_becomes_a_sub_group(self, existing_admin_client, project, groups_of, group, group_member):
+        _, managers, project_group = groups_of(project)
+        group_member(project_group['id'], member_group_id=group['id'])
+        response = existing_admin_client.put(f"/projects/{project['id']}/sub_groups/{group['id']}")
+        assert response.status_code == 200, response.text
+        assert response.json()['owner_group_id'] == managers['id']
+
+    def test_existing_group_becomes_a_collaboration(self, existing_admin_client, project, groups_of, group):
+        _, managers, project_group = groups_of(project)
+
+        response = existing_admin_client.put(f"/projects/{project['id']}/collaborations/{group['id']}")
+        assert response.status_code == 200, response.text
+        assert response.json()['owner_group_id'] == managers['id']
+
+        assert group['id'] in {g['id'] for g in existing_admin_client.get(f"/projects/{project['id']}/collaborations").json()}
+        assert ("group", group['id']) not in _direct(existing_admin_client, project_group['id'])
+
+    def test_group_in_the_project_cannot_be_a_collaboration(self, existing_admin_client, project, groups_of, group, group_member):
+        _, _, project_group = groups_of(project)
+        group_member(project_group['id'], member_group_id=group['id'])
+        assert existing_admin_client.put(f"/projects/{project['id']}/collaborations/{group['id']}").status_code == 400
+        assert existing_admin_client.get(f"/groups/{group['id']}").json()['owner_group_id'] is None
+
+    @pytest.mark.parametrize("route", ["sub_groups", "collaborations"])
+    def test_group_with_an_owner_is_refused(self, existing_admin_client, project, group_factory, route):
+        owner = group_factory()
+        owned = group_factory(owner_group_id=owner['id'])
+        response = existing_admin_client.put(f"/projects/{project['id']}/{route}/{owned['id']}")
+        assert response.status_code == 409, response.text
+        assert existing_admin_client.get(f"/groups/{owned['id']}").json()['owner_group_id'] == owner['id']
+        assert existing_admin_client.get(f"/projects/{project['id']}/sub_groups").json() == []
+
+    @pytest.mark.parametrize("route", ["sub_groups", "collaborations"])
+    def test_the_projects_own_groups_are_refused(self, existing_admin_client, project, groups_of, route):
+        pi, managers, project_group = groups_of(project)
+        # The pi group has no owner, but owning it would make the managers group own its own owner
+        for group_id, status in ((pi['id'], 400), (managers['id'], 409), (project_group['id'], 409)):
+            response = existing_admin_client.put(f"/projects/{project['id']}/{route}/{group_id}")
+            assert response.status_code == status, (group_id, response.text)
+
+    @pytest.mark.parametrize("route", ["sub_groups", "collaborations"])
+    def test_adopting_is_staff_only_and_needs_a_live_group(self, existing_admin_client, layout, group, route):
+        pid = layout["project"]['id']
+        for role in ("pi", "manager", "outsider"):
+            assert layout["clients"][role].put(f"/projects/{pid}/{route}/{group['id']}").status_code == 403, role
+        assert existing_admin_client.put(f"/projects/{pid}/{route}/999999999").status_code == 404
+
+
+class TestRecursiveUserRemoval:
+    """DELETE /groups/{id}/members/users/{user_id}/recursive on a project's members group"""
+
+    @pytest.fixture
+    def tree(self, existing_admin_client, project, groups_of, group_factory, group_member, plain_user_factory, client_as):
+        """The target is a direct member of the project group, of a sub-group the managers own,
+        and of a staff-owned group inside that sub-group"""
+
+        _, managers, project_group = groups_of(project)
+        sub = existing_admin_client.post(f"/projects/{project['id']}/sub_groups", json={"display_name": "Sub"}).json()
+        staff_owned = group_factory()
+        group_member(sub['id'], member_group_id=staff_owned['id'])
+
+        manager, target, outsider = plain_user_factory(0), plain_user_factory(1), plain_user_factory(2)
+        group_member(managers['id'], user_id=manager['id'])
+        for group_id in (project_group['id'], sub['id'], staff_owned['id']):
+            group_member(group_id, user_id=target['id'])
+
+        return {
+            "project_group": project_group, "sub": sub, "staff_owned": staff_owned, "target": target,
+            "manager": client_as(manager), "outsider": client_as(outsider),
+        }
+
+    def _url(self, tree, user_id=None) -> str:
+        return f"/groups/{tree['project_group']['id']}/members/users/{user_id or tree['target']['id']}/recursive"
+
+    def test_manager_removes_from_the_groups_they_administer(self, existing_admin_client, tree):
+        response = tree["manager"].delete(self._url(tree))
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert {g['id'] for g in body['removed_from']} == {tree['project_group']['id'], tree['sub']['id']}
+        # The staff-owned group is not theirs, so the target keeps access through it
+        assert body['remaining_paths'] == [[tree['project_group']['id'], tree['sub']['id'], tree['staff_owned']['id']]]
+        assert body['remaining_path_names'][0][-1] == tree['staff_owned']['display_name']
+
+        assert set(_direct(existing_admin_client, tree['staff_owned']['id'])) == {("user", tree['target']['id'])}
+        for group in ("project_group", "sub"):
+            assert ("user", tree['target']['id']) not in _direct(existing_admin_client, tree[group]['id'])
+        removed = audit_rows("action = 'member_removed' AND member_user_id = :u", u=tree['target']['id'])
+        assert {r['group_id'] for r in removed} == {tree['project_group']['id'], tree['sub']['id']}
+
+    def test_staff_remove_from_every_group(self, existing_admin_client, tree):
+        response = existing_admin_client.delete(self._url(tree))
+        assert response.status_code == 200, response.text
+        assert {g['id'] for g in response.json()['removed_from']} == {tree[k]['id'] for k in ("project_group", "sub", "staff_owned")}
+        assert response.json()['remaining_paths'] == []
+        members = existing_admin_client.get(f"/groups/{tree['project_group']['id']}/members").json()
+        assert tree['target']['id'] not in {m['user_id'] for m in members}
+
+    def test_only_in_groups_the_caller_does_not_administer(self, existing_admin_client, tree):
+        for group in ("project_group", "sub"):
+            existing_admin_client.delete(f"/groups/{tree[group]['id']}/members/users/{tree['target']['id']}")
+        response = tree["manager"].delete(self._url(tree))
+        assert response.status_code == 403, response.text
+        assert tree['staff_owned']['display_name'] in response.json()['detail']
+
+    def test_not_a_member_anywhere(self, existing_admin_client, tree, plain_user_factory):
+        stranger = plain_user_factory(3)
+        assert tree["manager"].delete(self._url(tree, stranger['id'])).status_code == 404
+
+    def test_caller_must_administer_the_group(self, tree):
+        assert tree["outsider"].delete(self._url(tree)).status_code == 403
 
 
 class TestProjectDeletion:

@@ -7,7 +7,7 @@ from userapp.core.models.tables import Group as GroupTable, GroupMember
 from userapp.core.models.views import GroupMembersView
 from userapp.core.schemas.general import GroupMembersView as GroupMembersViewSchema, GroupMembersLookupView
 from userapp.core.schemas.groups import GroupGet, GroupPost, GroupPatch, GroupMemberGet, GroupMemberPost, \
-    GroupMemberOfGet
+    GroupMemberOfGet, GroupUserRemovalGet
 from userapp.core.schemas.group_access import GroupAccessGet
 from userapp.core.schemas.users import UserLookupGet
 from userapp.core.services import audit, membership
@@ -234,6 +234,31 @@ async def add_group_member(
 @router.delete("/{group_id}/members/users/{user_id}", status_code=204, dependencies=[Depends(check_can_administer_group)])
 async def remove_group_user_member(group_id: int, user_id: int, session=Depends(session_generator), user_token=Depends(get_user_from_cookie)) -> None:
     await membership.remove_member(session, group_id=group_id, actor_id=_actor_id(user_token), user_id=user_id)
+
+
+@router.delete("/{group_id}/members/users/{user_id}/recursive", dependencies=[Depends(check_can_administer_group)])
+async def remove_group_user_member_recursively(
+    group_id: int,
+    user_id: int,
+    session=Depends(session_generator),
+    is_admin=Depends(is_admin),
+    user_token=Depends(get_user_from_cookie),
+) -> GroupUserRemovalGet:
+    """Remove the user from this group and from every group in it, at any depth, that the caller
+    administers. The response lists the groups the user left and any paths by which the user still
+    reaches this group, through groups the caller does not administer."""
+
+    removed = await membership.remove_user_from_group_tree(
+        session, group_id=group_id, user_id=user_id, actor_id=_actor_id(user_token), is_staff=is_admin,
+    )
+    remaining = await session.scalar(
+        select(GroupMembersView).where(GroupMembersView.group_id == group_id, GroupMembersView.user_id == user_id)
+    )
+    return GroupUserRemovalGet(
+        removed_from=removed,
+        remaining_paths=remaining.paths if remaining else [],
+        remaining_path_names=remaining.path_names if remaining else [],
+    )
 
 
 @router.delete("/{group_id}/members/groups/{member_id}", status_code=204, dependencies=[Depends(check_is_admin)])

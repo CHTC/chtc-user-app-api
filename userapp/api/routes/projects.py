@@ -12,14 +12,15 @@ from userapp.api.util import list_endpoint, get_one_endpoint, create_one_endpoin
 from userapp.core.schemas.projects import ProjectGet, ProjectGetFull, ProjectPost, ProjectPatch
 from userapp.api.load_options import project_load_options
 from userapp.core.schemas.user_project import UserProjectPost, ProjectPiPost, ProjectGroupMemberPost
-from userapp.core.schemas.groups import GroupGet, GroupMemberGet, GroupPathsGet
+from userapp.core.schemas.groups import GroupGet, GroupMemberGet, GroupPathsGet, ProjectGroupPost
 from userapp.core.schemas.note import NoteGet, NoteTableSchema, NotePost, NoteGetFull
 from userapp.core.schemas.general import JoinedProjectView as JoinedProjectViewSchema, \
     GroupMembersView as GroupMembersViewSchema, JoinedProjectLookupView, GroupMembersLookupView
 from userapp.core.models.tables import Project as ProjectTable, Note as NoteTable, UserNote, GroupEffectiveMember, \
     GroupMember
 from userapp.core.services import membership
-from userapp.core.services.access import project_sub_groups, project_collaborations, project_access_groups
+from userapp.core.services.access import project_sub_groups, project_collaborations, project_access_groups, \
+    create_project_group, adopt_project_group
 from userapp.core.models.views import JoinedProjectView as JoinedProjectViewTable, \
     GroupMembersView as GroupMembersViewTable
 from userapp.core.schemas.users import UserGet, UserLookupGet
@@ -34,7 +35,7 @@ JoinedProjectLookupView.model_rebuild(_types_namespace={'UserLookupGet': UserLoo
 JoinedProjectViewSchema.model_rebuild(_types_namespace={'UserLookupGet': UserLookupGet})
 
 # Fields only staff may change; a PI edits the rest of the project's metadata
-STAFF_ONLY_PROJECT_FIELDS = {"pi_group_id", "project_group_id", "accounting_group", "staff1", "staff2", "ticket"}
+STAFF_ONLY_PROJECT_FIELDS = {"accounting_group", "staff1", "staff2", "ticket"}
 
 # Staff-only routes get this per route because the viewing and editing routes below are open to
 # PIs and project administrators
@@ -178,17 +179,14 @@ async def create_project(project: ProjectPost, session=Depends(session_generator
 
 @router.put("/{project_id}", status_code=200, dependencies=[Depends(check_can_edit_project)])
 async def update_project(project_id: int, project: ProjectPatch, session=Depends(session_generator), is_admin=Depends(is_admin)) -> ProjectGetFull:
-    """Staff change anything; a PI changes everything but the group pointers, accounting group, staff and ticket"""
+    """Staff change anything but the group pointers, which never change; a PI also cannot change the
+    accounting group, staff or ticket"""
 
     if not is_admin and project.model_fields_set & STAFF_ONLY_PROJECT_FIELDS:
         raise HTTPException(
             status_code=403,
             detail=f"Only staff can change {sorted(project.model_fields_set & STAFF_ONLY_PROJECT_FIELDS)}",
         )
-
-    for group_id in (project.pi_group_id, project.project_group_id):
-        if group_id is not None:
-            await membership.get_live_group(session, group_id)
 
     await _get_project_or_404(session, project_id)
     return await update_one_endpoint(session, ProjectTable, project_id, project, load_options=project_load_options)
@@ -377,12 +375,60 @@ async def get_project_sub_groups(project_id: int, session=Depends(session_genera
     return await project_sub_groups(session, await _get_project_or_404(session, project_id))
 
 
+@router.post("/{project_id}/sub_groups", status_code=201, dependencies=staff_only)
+async def create_project_sub_group(project_id: int, group: ProjectGroupPost, session=Depends(session_generator), user_token=Depends(get_user_from_cookie)) -> GroupGet:
+    """Staff only: create a group owned by the project's managers group and make it a member of
+    the project group, with user_ids and group_ids as its first members"""
+
+    return await _create_project_group(session, project_id, "sub_group", group, user_token)
+
+
+@router.put("/{project_id}/sub_groups/{group_id}", dependencies=staff_only)
+async def make_project_sub_group(project_id: int, group_id: int, session=Depends(session_generator), user_token=Depends(get_user_from_cookie)) -> GroupGet:
+    """Staff only: make an existing group with no owner a sub-group. The project's managers group
+    becomes its owner and it becomes a member of the project group. 409 if it has an owner."""
+
+    return await adopt_project_group(
+        session, project=await _get_project_or_404(session, project_id), group_id=group_id,
+        role="sub_group", actor_id=_actor_id(user_token),
+    )
+
+
 @router.get("/{project_id}/collaborations", dependencies=[Depends(check_can_view_project)])
 async def get_project_collaborations(project_id: int, session=Depends(session_generator)) -> list[GroupGet]:
-    """Every group the project's managers group owns except the project group: the sub-groups
-    and the collaboration groups, which the managers own but which are not in the project group"""
+    """Collaborations: the groups the project's managers group owns that are not in the project
+    group at any depth"""
 
     return await project_collaborations(session, await _get_project_or_404(session, project_id))
+
+
+@router.post("/{project_id}/collaborations", status_code=201, dependencies=staff_only)
+async def create_project_collaboration(project_id: int, group: ProjectGroupPost, session=Depends(session_generator), user_token=Depends(get_user_from_cookie)) -> GroupGet:
+    """Staff only: create a group owned by the project's managers group that is not a member of
+    the project group, with user_ids and group_ids as its first members"""
+
+    return await _create_project_group(session, project_id, "collaboration", group, user_token)
+
+
+@router.put("/{project_id}/collaborations/{group_id}", dependencies=staff_only)
+async def make_project_collaboration(project_id: int, group_id: int, session=Depends(session_generator), user_token=Depends(get_user_from_cookie)) -> GroupGet:
+    """Staff only: make an existing group with no owner a collaboration. The project's managers
+    group becomes its owner. 409 if it has an owner; 400 if it is in the project group."""
+
+    return await adopt_project_group(
+        session, project=await _get_project_or_404(session, project_id), group_id=group_id,
+        role="collaboration", actor_id=_actor_id(user_token),
+    )
+
+
+async def _create_project_group(session, project_id: int, role, group: ProjectGroupPost, user_token) -> GroupGet:
+    return await create_project_group(
+        session,
+        project=await _get_project_or_404(session, project_id),
+        role=role,
+        actor_id=_actor_id(user_token),
+        **group.model_dump(),
+    )
 
 
 @router.get("/{project_id}/access_groups", dependencies=staff_only)

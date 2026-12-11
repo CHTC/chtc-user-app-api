@@ -1,5 +1,7 @@
 import random
 
+import pytest
+
 from userapp.api.tests.conftest import audit_rows
 from userapp.core.models.enum import EntityManagerEnum
 
@@ -93,6 +95,16 @@ class TestGroups:
         response = admin_client.post("/groups", json=new_group_data)
 
         assert response.status_code == 422, f"Adding a group with an invalid name should return a 422 status code. Got {response.content} instead."
+
+    @pytest.mark.parametrize("unix_name", ["", "1group", "-group"])
+    def test_add_invalid_group_name_start(self, admin_client, unix_name):
+        """A unix name must be non-empty and start with a letter or underscore"""
+
+        new_group_data = {**group_data_f(), "unix_name": unix_name}
+
+        response = admin_client.post("/groups", json=new_group_data)
+
+        assert response.status_code == 422, f"unix_name {unix_name!r} should return a 422 status code. Got {response.content} instead."
 
     def test_add_duplicate_name(self, admin_client, group):
         response = admin_client.post("/groups", json={**group_data_f(), "unix_name": group['unix_name']})

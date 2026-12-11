@@ -80,6 +80,19 @@
 - Only staff make a project someone's primary project, through the existing `PATCH /users/{id}`, and that changes no membership ([details](#primary-project-star-stays-staff-only)) [api, ui, users, projects, clarification, hil]
 - A Details page section whose tables are all empty is hidden ([details](#empty-details-sections-are-hidden)) [ui, addition, hil]
 - `GET /projects` lists the projects a non-staff user manages, and the non-staff nav shows Projects to managers in place of Groups ([details](#managers-get-projects-instead-of-groups)) [api, ui, projects, permissions, addition, hil]
+- A project's `pi_group_id` and `project_group_id` are set when it is created and never change: `PUT /projects/{id}` rejects them with 422 for everyone, staff included ([details](#project-group-pointers-never-change)) [api, ui, projects, groups, deviation, hil]
+- `POST /projects/{id}/sub_groups` and `/collaborations` create a group owned by the project's managers group, a sub-group also joining the project group, with optional initial users and groups; `GET /collaborations` no longer lists sub-groups ([details](#create-sub-groups-and-collaborations-under-a-project)) [api, ui, projects, groups, addition, hil]
+- The create routes are staff only, take the `POST /groups` unix fields, add repeated ids once, and fail whole if any member cannot be added ([details](#project-sub-group-and-collaboration-create-details)) [api, projects, groups, permissions, clarification, autonomous]
+- `DELETE /groups/{id}/members/users/{user_id}/recursive` removes a user from a group and from every group inside it that the caller administers, and reports any access the user keeps ([details](#recursive-user-removal)) [api, membership, permissions, addition, hil]
+- Recursive removal answers 403 when the user is only in groups the caller does not administer, 404 when they are in none, and for staff also removes a PI from the project's pi group ([details](#recursive-removal-edge-cases)) [api, membership, permissions, clarification, hil]
+- `PUT /projects/{id}/sub_groups/{group_id}` and `/collaborations/{group_id}` make an existing group with no owner a sub-group (managers own it, it joins the project group) or a collaboration (managers own it) ([details](#make-an-existing-group-a-sub-group-or-collaboration)) [api, projects, groups, addition, hil]
+- Making an existing group part of a project is staff only, keeps an existing direct membership, and refuses a collaboration that is already in the project group ([details](#adopting-existing-groups-edge-cases)) [api, projects, groups, permissions, clarification, autonomous]
+- The project Access page's dialogs, one for sub-groups and one for collaborations, open on an "Existing group" tab that calls the new PUT routes, with a "New group" tab beside it; the picker lists only groups with no owner ([details](#existing-group-in-the-create-project-group-dialog)) [ui, projects, groups, addition, hil]
+- A group's Members page lists every user in the group, also those there only through a member group, with an Access column and the remove-from-member-groups-too menu, as the project's Members page already did ([details](#group-members-page-matches-the-project-members-page)) [ui, groups, membership, deviation, hil]
+- The project and group Members pages page their tables 10 rows at a time, and a highlighted user (`?user=N`) opens on their page ([details](#members-pages-are-paged)) [ui, groups, projects, lists, addition, hil]
+- A `unix_name` must now start with a letter or underscore, so an empty name or a leading digit or hyphen is refused with 422 ([details](#unix-names-must-start-with-a-letter-or-underscore)) [api, groups, validation, deviation, hil]
+- Staff can still adopt a group that sits inside the project's PI or managers group, which would let managers grow those groups; accepted as unlikely ([details](#adopting-a-group-inside-the-pi-or-managers-group-is-allowed)) [api, projects, permissions, design-issue, hil]
+- On the Members pages the bulk "New group" dialog closes after a group is created, and "Remove from X" in a user's remove menu acts without a confirmation; both accepted as they are ([details](#members-page-dialog-behaviours-accepted-as-is)) [ui, membership, clarification, hil]
 
 # Detailed
 
@@ -626,7 +639,7 @@ The `DISTINCT (group_id, user_id)` projection is the flat effective set. A GIN i
 
 **Design says:** "Members of the pi_group edit the project's metadata"; "pi_group ... Only staff change it."
 
-**What was done:** A non-staff PI whose body names any of `pi_group_id`, `project_group_id`, `accounting_group`, `staff1`, `staff2`, `ticket` gets 403, whether or not the value differs from the stored one. Staff changing `pi_group_id` or `project_group_id` must name a live group (404 otherwise). The UI's project form disables the ticket field for non-staff and leaves it out of the body, as it already did for the other five.
+**What was done:** A non-staff PI whose body names any of `pi_group_id`, `project_group_id`, `accounting_group`, `staff1`, `staff2`, `ticket` gets 403, whether or not the value differs from the stored one. Staff changing `pi_group_id` or `project_group_id` must name a live group (404 otherwise); superseded 2026-12-10, nobody changes them ([details](#project-group-pointers-never-change)). The UI's project form disables the ticket field for non-staff and leaves it out of the body, as it already did for the other five.
 
 **Decided by:** The field-set rule and the first five fields: Autonomous (Claude), the user was not asked. `ticket`: HIL (user), 2026-11-06: "PI's shouldn't be able to write the ticket field."
 
@@ -1137,7 +1150,7 @@ Deleting a project used to query its notes after the delete, when the `user_note
 **What was done:** No schema change: the managers group (the project group's owner) links them. In `services/access.py`:
 
 - `project_sub_groups`: every live group that is a member of the project group at any depth, with every path from the project group down (`membership.member_group_paths`). Route `GET /projects/{id}/sub_groups`, project view rule.
-- `project_collaborations`: every live group whose `owner_group_id` is the managers group, except the project group. Sub-groups the managers own are listed too. Route `GET /projects/{id}/collaborations`, project view rule.
+- `project_collaborations`: every live group whose `owner_group_id` is the managers group, except the project group. Sub-groups the managers own were listed too until 2026-12-10; now they are left out, matching the user's definition ([details](#create-sub-groups-and-collaborations-under-a-project)). Route `GET /projects/{id}/collaborations`, project view rule.
 - `project_access_groups`: live groups with a `unix_gid` that contain the project group, a sub-group or a collaboration, directly or not, with the paths down to them. Route `GET /projects/{id}/access_groups`, staff only.
 
 The paths responses are `GroupPathsGet` (`group`, `paths`, `path_names`). The project's Access page (`src/app/projects/access/view.tsx`) shows them as "Project Sub-Groups", "Project Collaborations" and, for staff, "Project Access" (`src/components/ProjectGroupsPanel`). A row links to the group's page for staff, and for others when the group is owned by the managers group, whose effective members (managers and PIs) own it. Only staff create these groups, as every group. Tests: `test_projects.py` `TestProjectGroupClasses`.
@@ -1200,7 +1213,7 @@ The paths responses are `GroupPathsGet` (`group`, `paths`, `path_names`). The pr
 
 **Design says:** "The members view is a table of every user with access through the group."
 
-**What was done:** Members has no sub-pages. The Members page of a project, group or project PIs lists direct members only: a Groups table with an "Add group" form (staff only) above a Users table with an "Add user" form. The flat table of every user and how they have access is on the Details page. `/projects/members/users/` and `/groups/members/users/` redirect to the Details page (`IdRedirect`). The PIs page's direct view now lists direct PIs only; Details lists every PI.
+**What was done:** Members has no sub-pages. The Members page of a project, group or project PIs lists direct members only: a Groups table with an "Add group" form (staff only) above a Users table with an "Add user" form. The flat table of every user and how they have access is on the Details page. `/projects/members/users/` and `/groups/members/users/` redirect to the Details page (`IdRedirect`). The PIs page's direct view now lists direct PIs only; Details lists every PI. The Users table of a project's and (since 2026-12-10) a group's Members page later came to list every user in the group with how they got in ([details](#group-members-page-matches-the-project-members-page)).
 
 **Decided by:** HIL (user), 2026-12-07: "Now the details page will have the flat users table. So members can just be the current direct page." and "have a separation between added groups and added users. Two tables? Update: Do this. Don't show the groups table if the user is a manager." Claude hid it from every non-staff viewer, since only staff change member groups now, and applied the same split to the PIs page. The user confirmed hiding it from PIs, adding that "managers" means effective members of the managers group, which includes PIs by default; nothing in this change special-cases PIs.
 
@@ -1251,3 +1264,189 @@ The paths responses are `GroupPathsGet` (`group`, `paths`, `path_names`). The pr
 **Impact:** Supersedes the non-staff "Your groups" page as a nav destination; `/groups/` still works by URL. Someone who owns a group outside any project no longer has a nav link to it.
 
 **Tags:** [api, ui, projects, permissions, addition, hil]
+
+## Project group pointers never change
+
+**Design says:** Project: a pi group, a managers group and the project group, created with the project. Silent on repointing a project at other groups.
+
+**What was done:** `ProjectPatch` no longer has `pi_group_id` or `project_group_id`, and a `PUT /projects/{id}` body naming either is a 422 for staff and PIs alike, rather than being silently ignored (`IMMUTABLE_PROJECT_FIELDS`, `ProjectPatch.reject_group_changes` in `core/schemas/projects.py`). `STAFF_ONLY_PROJECT_FIELDS` and the live-group check in `update_project` drop them. `POST /projects` still accepts existing groups at creation. UI: `ProjectForm` sends the two ids on create only and shows the PI Group and Project Group pickers read-only on edit, with "A project's groups cannot be changed". Tests that nulled a project's groups through the PUT now do it in the database (`conftest.clear_project_groups`, `_sql` in `test_membership.py`); `test_groups_cannot_be_changed` replaces `test_staff_pointer_change_must_name_a_live_group`.
+
+**Decided by:** HIL (user), 2026-12-10: "Please remove the ability to change a projects PI and Member group from the API. This should never happen."
+
+**Why:** Every class of project group (sub-groups, collaborations, access) and the managers group are found through these two pointers; repointing would orphan them.
+
+**Impact:** A client sending the whole project back on edit must leave the two ids out. Deleting a group still nulls a project's pointer to it (`delete_group`), which is not an API change of the pointer. Supersedes part of [PI PUT field restriction](#pi-put-field-restriction).
+
+**Tags:** [api, ui, projects, groups, deviation, hil]
+
+## Create sub-groups and collaborations under a project
+
+**Design says:** Silent; the classes come from the 2026-12-07 feedback (see [Project sub-groups, collaborations and access groups](#project-sub-groups-collaborations-and-access-groups)).
+
+**What was done:** `POST /projects/{id}/sub_groups` and `POST /projects/{id}/collaborations` take `ProjectGroupPost` (`display_name`, optional `unix_name`, `unix_gid`, `description`, `user_ids`, `group_ids`) and return the new `GroupGet` with 201. Both create a group owned by the managers group (the project group's owner); a sub-group is then added as a direct member of the project group; the users and groups become direct members of the new group (`access.create_project_group`). The `group_created` audit entry has `created_for: {"entity": "project", "entity_id": <id>, "role": "sub_group" | "collaboration"}`. `project_collaborations` now leaves out every group in the project group at any depth, so `GET /collaborations` no longer lists sub-groups, and the UI's Collaborations table drops the filtering it did for that. Tests: `TestProjectGroupClasses` in `test_projects.py`.
+
+**Decided by:** HIL (user), 2026-12-10: "add endpoints to create a sub_group, and a collaboration that live under a project. Each should take a optional list of user and group ids as initial members. ... a sub-group is owned by the projects managers and is a member of the project members. A Collaboration is owned by the project managers but not a sub-group."
+
+**Why:** Until now staff built these by hand from `POST /groups` and membership calls. The collaborations list change brings the API in line with the definition the user gave on 2026-12-07 and repeated here.
+
+**Impact:** A managers-owned group in the project group is now only in Sub-groups, not in both tables. No UI for creating them yet.
+
+**Tags:** [api, ui, projects, groups, addition, hil]
+
+## Project sub-group and collaboration create details
+
+**Design says:** Silent.
+
+**What was done:** Both routes are staff only. The body also takes `unix_name` and `unix_gid` as `POST /groups` does (a `unix_gid` needs a `unix_name`). A repeated id is added once. The request is one transaction: an unknown user or group (404) or a membership cycle (400, e.g. the project group inside its own sub-group) creates nothing. A project with no project group, or whose project group has no owner, gets 400.
+
+**Decided by:** Autonomous (Claude). Staff only follows the user's 2026-12-07 "Only staff create groups" and "staff mutate member groups"; the rest the user was not asked about.
+
+**Why:** Matching `POST /groups` keeps one way to make a unix group; all-or-nothing avoids half-built groups.
+
+**Alternatives considered:** Letting the project's managers create them, since they own the result; not done without the user's say, as it reverses the 2026-12-07 rule.
+
+**Impact:** PIs and managers still ask staff for new sub-groups and collaborations.
+
+**Tags:** [api, projects, groups, permissions, clarification, autonomous]
+
+## Recursive user removal
+
+**Design says:** Silent; removal is one direct membership at a time.
+
+**What was done:** `DELETE /groups/{id}/members/users/{user_id}/recursive`, allowed to anyone who administers the group (`check_can_administer_group`). It removes the user's direct membership of the group and of every group below it at any depth (`descendant_group_ids`) that the caller administers, each through `remove_member` with its own `member_removed` audit entry, in one transaction (`membership.remove_user_from_group_tree`). It returns 200 with `GroupUserRemovalGet`: `removed_from` (groups) and `remaining_paths` / `remaining_path_names`, the `group_members_view` paths by which the user still reaches the group, empty when they no longer do. Tests: `TestRecursiveUserRemoval` in `test_projects.py`.
+
+**Decided by:** HIL (user), 2026-12-10: "add a endpoint to DELETE a user from a group and all sub-groups if they can ... one button that I can call on the project members group that will remove them from that and the sub-group which I both manage."
+
+**Why:** Removing someone from a project otherwise takes one call per group, and the plain remove only says where access still comes from.
+
+**Impact:** No UI button yet. The existing single-group `DELETE /groups/{id}/members/users/{user_id}` is unchanged.
+
+**Tags:** [api, membership, permissions, addition, hil]
+
+## Recursive removal edge cases
+
+**Design says:** Silent.
+
+**What was done:** "If they can" is read as "groups the caller administers": staff administer all; others administer groups whose owner group they are an effective member of. Rights are checked for every group before any removal. A user with no direct membership in the tree is a 404; one whose memberships are all in groups the caller does not administer is a 403 naming those groups. The tree includes the project's pi group, because the pi group is a member of the project group. The pi group has no owner, so only staff remove someone from it, but a staff call on the project group does remove a PI from the pi group.
+
+**Decided by:** The reading of "if they can" and the 403/404 answers: Autonomous (Claude), told to the user in chat. Keeping the pi group in the tree: HIL (user), 2026-12-10. Asked whether a staff call should skip the pi group, the user answered "No it shouldn't."
+
+**Why:** It applies the ownership rule as it is, with no special case for PIs, as with managers.
+
+**Alternatives considered:** Skipping the pi group as the sub-groups list does; the user declined it.
+
+**Impact:** Staff using this on a PI's row also end that person's PI role.
+
+**Tags:** [api, membership, permissions, clarification, hil]
+
+## Make an existing group a sub-group or collaboration
+
+**Design says:** Silent; follows the 2026-12-07 class definitions.
+
+**What was done:** `PUT /projects/{id}/sub_groups/{group_id}` makes the project's managers group the group's owner and adds the group as a direct member of the project group. `PUT /projects/{id}/collaborations/{group_id}` only sets the owner. Both return the group (200), are one transaction, and use `set_owner_group` and `add_member`, so they write `owner_group_changed` and `member_added` audit entries (`access.adopt_project_group`). A group that already has an owner is a 409, and nothing changes. Tests: `TestProjectGroupClasses` in `test_projects.py`.
+
+**Decided by:** HIL (user), 2026-12-10: "add a way to make an existing group a project sub-group/collaboration. Make it a sub-group by making it a member and making the project managers its owner. Make it a collaboration by making the projects managers its owner. You can fail it the group already has a owner."
+
+**Why:** Existing groups like `bhaskar_group` need to be brought under a project without being recreated, so their unix name and gid stay.
+
+**Impact:** No UI yet.
+
+**Tags:** [api, projects, groups, addition, hil]
+
+## Adopting existing groups edge cases
+
+**Design says:** Silent.
+
+**What was done:** Both routes are staff only. A group that is already a direct member of the project group but has no owner becomes a sub-group by getting the owner alone. A group that is in the project group at any depth cannot become a collaboration (400), because the collaborations list leaves out sub-groups. The project's own groups are refused: the project and managers groups have owners (409), and the pi group, which has none, would make the managers group own its own owner (400 from `set_owner_group`'s loop check). An unknown or deleted group is a 404; a project without a managers group is a 400.
+
+**Decided by:** Autonomous (Claude). The user was told in chat.
+
+**Why:** Staff only matches the create routes and the "only staff change ownership" rule. The other answers keep a group in exactly one class.
+
+**Impact:** To make a nested group a collaboration, staff first remove it from the project.
+
+**Tags:** [api, projects, groups, permissions, clarification, autonomous]
+
+## Existing group in the create project group dialog
+
+**Design says:** Silent.
+
+**What was done:** `CreateProjectGroupDialog` takes a fixed `kind` (was `initialKind` with a Kind radio): "Add sub-group" and "Add collaboration" on a project's Access page, and the members table's actions, each open their own dialog, titled "Add project sub-group" / "Add project collaboration". Two tabs, Existing group (the default) and New group, switch the body. Existing group is a group picker filtered to `owner_group_id=is.null` and submits `PUT /projects/{id}/sub_groups|collaborations/{group_id}`; the alert reads "Made <group> a project <kind>". New group is the create form as before. The tabs are hidden, and the dialog is New group only, when it is opened with users to add (from a members table selection), since adopting a group adds no users. After each success the dialog stays open on the same tab with its fields and users cleared, the group pickers' cached lists are revalidated so an adopted group drops out, and its Cancel button reads Close.
+
+**Decided by:** HIL (user), 2026-12-10: "Can you add this to the UI? Add it to the Modal on the access page?", then "default to an existing group ... one for Sub-Group and one for collaboration. If they click the wrong button to open they can go back. Also instead of a radio use tabs to section between new or existing group." Then "keep the modal open until it is closed rather then close on success." The picker filter and hiding the tabs for preselected users: Autonomous (Claude), told to the user in chat.
+
+**Why:** One dialog for both ways of giving a project a group. Filtering to unowned groups leaves out groups the API would refuse with 409, though the project's own pi group (no owner) is still listed and is refused with 400.
+
+**Impact:** UI only.
+
+**Tags:** [ui, projects, groups, addition, hil]
+
+## Group members page matches the project members page
+
+**Design says:** "The members view is a table of every user with access through the group."
+
+**What was done:** `GroupMembersPanel`, on a group's Members page, no longer filters its Users table to direct members. Like `ProjectMembersTable`, it lists everyone in the group, shows the Access column (direct, through which groups, or both), lets only direct members be removed with the plain remove, and gives a user who is also in a member group the menu to remove them from the group and its member groups (`DELETE /groups/{id}/members/users/{user_id}/recursive`), also as a bulk action. The empty message is "No members". The Details page is unchanged.
+
+**Decided by:** HIL (user), 2026-12-10: "I see in the project users you show all the members, even those just in the sub groups. Please use this same membership page for the groups page."
+
+**Why:** One members page behaves the same for projects and groups.
+
+**Impact:** Reverses, for groups, the "direct members only" Members page of [Members pages split groups and users](#members-pages-split-groups-and-users). UI only.
+
+**Tags:** [ui, groups, membership, deviation, hil]
+
+## Members pages are paged
+
+**Design says:** Silent.
+
+**What was done:** The project and group Members pages wrap their tables in `PagedTables pageSize={10}`, as the Details pages already did, so the Users table (and, for staff, the member groups table) pages in the browser once it has more than 10 rows. `StaticTable` gains `focus` / `onFocusShown`: given a row's key and index it turns to that row's page and calls back once it is rendered. `MembersTable` uses it for `?user=N`, replacing its scroll effect, which could not find a row on another page. "Select all" still selects every user, not just the shown page.
+
+**Decided by:** HIL (user), 2026-12-10: "Please have the member tables paginated with a table size of 10 for both these pages." Paging to the highlighted user and selecting across pages: Autonomous (Claude), told to the user in chat.
+
+**Why:** Long member lists push the page's controls far down. The highlight links from access chips must still land on the user.
+
+**Impact:** UI only.
+
+**Tags:** [ui, groups, projects, lists, addition, hil]
+
+## Unix names must start with a letter or underscore
+
+**Design says:** Silent on the format of unix names.
+
+**What was done:** `unix_name_validator` (`userapp/core/schemas/groups.py`) now matches `[a-zA-Z_][a-zA-Z0-9_-]*` instead of `[a-zA-Z0-9_-]*`, so `""`, `1group` and `-group` get 422. The error message now says what is allowed. `test_add_invalid_group_name_start` covers it.
+
+**Decided by:** HIL (user), 2026-12-11. Claude's review found that an empty name passed (and with a `unix_gid` would be exported by `GET /unix_groups`); the user replied "Fix the other 3 you found."
+
+**Why:** The old pattern accepted an empty string, and its error message already claimed a name could not start with a digit. With the collaboration group carrying the lab's unix name, that name matters more.
+
+**Impact:** Only new writes are checked. Any existing row whose name starts with a digit or hyphen still loads, but saving a change to that name will be refused. Staff may want to check existing data.
+
+**Tags:** [api, groups, validation, deviation, hil]
+
+## Adopting a group inside the PI or managers group is allowed
+
+**Design says:** Silent. PIs decide who the managers are; managers decide who the members are.
+
+**What was done:** Nothing. `adopt_project_group` checks for ownership loops, so the PI group itself is refused. It does not refuse a group that is already inside the PI group or the managers group. After such an adopt, the managers own that group and so can add people to it, which makes them PIs or managers.
+
+**Decided by:** HIL (user), 2026-12-11. Claude's review raised it and proposed refusing such groups; the user replied "This is fine, this likely won't happen."
+
+**Why:** Only staff can adopt, and a group with no owner inside the PI or managers group is not expected.
+
+**Impact:** Staff should not adopt a group that is a member of a project's PI or managers group.
+
+**Tags:** [api, projects, permissions, design-issue, hil]
+
+## Members page dialog behaviours accepted as is
+
+**Design says:** Silent.
+
+**What was done:** Nothing changed. On the Members pages, creating a group from the bulk toolbar clears the selection, which unmounts the toolbar and so closes the "New group" dialog after the first group (the Access page dialog stays open). The "Remove from X" item in a user's remove menu deletes the direct membership at once; the "and its sub-groups" item still asks first.
+
+**Decided by:** HIL (user), 2026-12-11, after Claude's review raised both: "I approve this" and "THis is also fine".
+
+**Why:** The bulk flow usually creates one group for the selected users; the direct removal is the narrow, easily undone option.
+
+**Impact:** UI only.
+
+**Tags:** [ui, membership, clarification, hil]

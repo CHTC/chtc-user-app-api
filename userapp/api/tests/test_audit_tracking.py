@@ -105,7 +105,8 @@ class TestRowsAreTracked:
 
     def test_unchanged_write_logs_nothing(self, existing_admin_client, plain_user_factory):
         created = plain_user_factory(random.randint(0, 10**6))
-        existing_admin_client.patch(f"/users/{created['id']}", json={"name": created['name']})
+        response = existing_admin_client.patch(f"/users/{created['id']}", json={"name": created['name']})
+        assert response.status_code == 200, response.text
         assert _entries("users", created['id'], "metadata_changed") == []
 
 
