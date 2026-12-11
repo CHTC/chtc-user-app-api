@@ -68,9 +68,12 @@ class CondorQDaySource(CondorQSource):
 
 class ClusterSeries(BaseModel):
     """One cluster's window-long series. Bins are sparse [binIndex, count] pairs,
-    bin indices ascending."""
+    bin indices ascending.
 
-    cluster: int
+    `cluster` is null when the payload was asked for without per-cluster detail
+    (byCluster false): the one series then covers every job in the window."""
+
+    cluster: Optional[int]
     batch: str
     total: int
     openingActive: int
@@ -92,6 +95,9 @@ class JobSeries(BaseModel):
     days: list[str]
     binHours: int
     binsPerDay: int
+    # False when every cluster was summed into one series (see ClusterSeries);
+    # `batches` is then empty, since there is nothing left to group.
+    byCluster: bool = True
     series: list[ClusterSeries]
     batches: list[BatchInfo]
     sources: JobSeriesSources
@@ -118,7 +124,7 @@ class Cohort(BaseModel):
     whole cohort -- which is what lets a viewer stitch consecutive windows into
     one calendar."""
 
-    cluster: int
+    cluster: Optional[int]
     day: str
     queued: int
     asOf: dict[str, tuple[int, int, int, int]]
@@ -145,7 +151,7 @@ class ActivityRow(BaseModel):
     lines but in `changed` once. Both are reported because the calendar wants the
     first and the day detail wants the second."""
 
-    cluster: int
+    cluster: Optional[int]
     day: str
     started: int
     completed: int
@@ -158,7 +164,7 @@ class CarryRow(BaseModel):
     """Non-terminal jobs held at the end of one day. `day` is the sentinel
     "window-start" for the census taken at the instant the window opened."""
 
-    cluster: int
+    cluster: Optional[int]
     day: str
     placed: int
     active: int
@@ -176,6 +182,10 @@ class JobDaySummary(BaseModel):
     timezone: str
     days: list[str]
     states: list[str]
+    # False when every cluster was summed together: each cohort, activity and
+    # carry row then has a null `cluster` and covers every job, and `clusters`
+    # and `batches` are empty.
+    byCluster: bool = True
     clusters: list[ClusterInfo]
     batches: list[BatchInfo]
     cohorts: list[Cohort]
@@ -212,6 +222,9 @@ class UserRangeRow(BaseModel):
     failedPct: float
     retried: int
     retriedPct: float
+    # Distinct clusters with a job that finished in the range. Not a sum of the
+    # days: a cluster that finished jobs on several days is counted once.
+    clusters: int
     avgRuntimeSeconds: Optional[float] = Field(default=None)
 
     # Requested against used. The gap between the two totals is the over-request
@@ -235,6 +248,20 @@ class UserRangeRow(BaseModel):
     # Cores summed over jobs. Distinct from coreHours above, which weights each
     # job by how long it held them.
     cpusRequested: float
+
+
+class ClusterCount(BaseModel):
+    """How many clusters an owner had open in a window: the jobs history saw
+    finish in it, plus the live queue's. What the viewer reads to decide whether
+    to ask for per-cluster detail at all."""
+
+    owner: str
+    start: str
+    end: str
+    clusters: int
+    # Above this many, the viewer asks for the payloads without per-cluster
+    # detail (by_cluster=false).
+    limit: int
 
 
 class UserRangeSummary(BaseModel):

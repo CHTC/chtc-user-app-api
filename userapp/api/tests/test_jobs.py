@@ -13,6 +13,7 @@ that lifting the gate later is a one-line change rather than a rewrite.
 """
 
 import asyncio
+from array import array
 from datetime import date, datetime, timedelta
 
 import pytest
@@ -44,15 +45,16 @@ def stub_builders(monkeypatch):
             },
         }
 
-    async def fake_series(owner, days_back, bin_hours, start=None, end=None):
+    async def fake_series(owner, days_back, bin_hours, start=None, end=None, by_cluster=True):
         calls.append({"endpoint": "series", "owner": owner,
                       "days_back": days_back, "bin_hours": bin_hours,
-                      "start": start, "end": end})
+                      "start": start, "end": end, "by_cluster": by_cluster})
         return {**_payload(owner), "binHours": bin_hours, "binsPerDay": 24 // bin_hours, "series": []}
 
-    async def fake_day_summary(owner, days_back, start=None, end=None):
+    async def fake_day_summary(owner, days_back, start=None, end=None, by_cluster=True):
         calls.append({"endpoint": "day-summary", "owner": owner,
-                      "days_back": days_back, "start": start, "end": end})
+                      "days_back": days_back, "start": start, "end": end,
+                      "by_cluster": by_cluster})
         payload = _payload(owner)
         payload["sources"]["adstash"]["terminalRecords"] = 0
         payload["sources"]["condorQ"]["stillQueued"] = 0
@@ -74,7 +76,12 @@ def stub_builders(monkeypatch):
 
     monkeypatch.setattr(job_history, "build_job_series", fake_series)
     monkeypatch.setattr(job_history, "build_job_day_summary", fake_day_summary)
+    async def fake_cluster_count(owner, start, end):
+        calls.append({"endpoint": "cluster-count", "owner": owner, "start": start, "end": end})
+        return {"owner": owner, "start": start, "end": end, "clusters": 0, "limit": 1000}
+
     monkeypatch.setattr(job_history, "build_user_range_summary", fake_user_range_summary)
+    monkeypatch.setattr(job_history, "build_cluster_count", fake_cluster_count)
     # Otherwise the first test's answer would be served to every later one.
     monkeypatch.setattr(_util, "CACHE_SECONDS", 0)
     # Fixture users are on randomly named submit nodes, not ap2001, so the AP
@@ -223,6 +230,25 @@ class TestJobsParameters:
         )
 
         assert response.status_code == 422
+
+    @pytest.mark.parametrize("endpoint", ["/jobs/series", "/jobs/day-summary"])
+    def test_per_cluster_detail_is_on_unless_turned_off(self, existing_admin_client, user, stub_builders, endpoint):
+        existing_admin_client.get(endpoint, params={"owner": user["netid"]})
+        existing_admin_client.get(endpoint, params={"owner": user["netid"], "by_cluster": "false"})
+
+        assert [call["by_cluster"] for call in stub_builders] == [True, False]
+
+    def test_cluster_count_takes_the_owner_and_range(self, existing_admin_client, user, stub_builders):
+        response = existing_admin_client.get(
+            "/jobs/cluster-count",
+            params={"owner": user["netid"], "start": "2026-08-01", "end": "2026-09-01"},
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["limit"] == 1000
+        assert stub_builders == [
+            {"endpoint": "cluster-count", "owner": user["netid"], "start": "2026-08-01", "end": "2026-09-01"}
+        ]
 
     def test_bin_width_must_divide_a_day(self, existing_admin_client, user):
         response = existing_admin_client.get(
@@ -457,6 +483,21 @@ class TestUserRangeAggregation:
         # would claim the opposite -- that every byte it asked for sat empty.
         assert quiet["diskPct"] is None
         assert quiet["memoryPct"] == pytest.approx(5.0)
+
+    def test_clusters_are_counted_once_across_days(self, monkeypatch):
+        days = iter([
+            {"owners": {"busy": self._day(jobs=3)}, "clusters": {"busy": array("q", [1, 2, 3])}, "dropped": 0},
+            {"owners": {"busy": self._day(jobs=2)}, "clusters": {"busy": array("q", [3, 4])}, "dropped": 0},
+        ])
+
+        async def fake_fetch(day):
+            return next(days)
+
+        monkeypatch.setattr(_util, "fetch_user_day", fake_fetch)
+        monkeypatch.setattr(_util, "CACHE_SECONDS", 0)
+
+        [row] = self._summary()["users"]
+        assert row["clusters"] == 4, "cluster 3 finished jobs on both days and is one cluster"
 
     def test_a_truncated_day_truncates_the_range(self, monkeypatch, two_days):
         async def fake_fetch(day):
@@ -974,14 +1015,126 @@ class TestHistoryFolding:
             9: "b9", 10: "b10", 11: "b11", 20: "live-batch",
         }
 
+    def _load_one_week_summed(self, monkeypatch):
+        """Both payloads for the same week as _load_one_week, asked for without
+        per-cluster detail. The fake drops the ClusterId column from any grouped
+        history statement that no longer asks for it, and sums the rows that
+        then share a key, as htcondordb would."""
+        monkeypatch.setattr(_util, "CACHE_SECONDS", 60)
+        for store in ("_live_cache", "_live_cache_locks", "_week_cache", "_week_cache_locks"):
+            monkeypatch.setattr(_util, store, {})
+        full = self._one_week_of_history(monkeypatch)
+        grouped = _util.db_query
+        calls = []
+
+        async def summed(sql, params=()):
+            calls.append((sql, list(params)))
+            rows = await grouped(sql, params)
+            if f"FROM {_util.HISTORY_TABLE}" not in sql or "GROUP BY ClusterId" in sql or "ProcId" in sql:
+                return rows
+            merged: dict[tuple, int] = {}
+            for row in rows:
+                merged[tuple(row[1:-1])] = merged.get(tuple(row[1:-1]), 0) + row[-1]
+            return [(*key, count) for key, count in merged.items()]
+
+        monkeypatch.setattr(_util, "db_query", summed)
+        start, end = "2026-08-28", "2026-09-04"
+
+        async def page():
+            return await asyncio.gather(
+                _util.build_job_series("alice", 7, 24, start=start, end=end, by_cluster=False),
+                _util.build_job_day_summary("alice", 7, start=start, end=end, by_cluster=False),
+            )
+
+        payloads = asyncio.run(page())
+        for payload in payloads:
+            payload.pop("generatedAt", None)
+        return payloads, calls
+
+    def test_summed_payloads_ask_for_no_cluster_key_and_no_batches(self, monkeypatch):
+        _, calls = self._load_one_week_summed(monkeypatch)
+
+        history = [sql for sql, _ in calls if f"FROM {_util.HISTORY_TABLE}" in sql and "GROUP BY" in sql]
+        assert history, "the week's history was still read"
+        assert not any("ClusterId" in sql.split("GROUP BY")[1] for sql in history)
+        assert not any("JobBatchName" in sql for sql, _ in calls if f"FROM {_util.HISTORY_TABLE}" in sql)
+
+    def test_summed_payloads_are_the_sums_of_the_per_cluster_ones(self, monkeypatch):
+        (series, days), _ = self._load_one_week(monkeypatch, cache_seconds=60)
+        (summed_series, summed_days), _ = self._load_one_week_summed(monkeypatch)
+
+        assert summed_series["byCluster"] is False and summed_days["byCluster"] is False
+        assert summed_series["batches"] == [] and summed_days["batches"] == []
+        assert summed_days["clusters"] == []
+
+        [one] = summed_series["series"]
+        assert one["cluster"] is None
+        assert one["openingActive"] == sum(entry["openingActive"] for entry in series["series"])
+        assert one["total"] == sum(entry["total"] for entry in series["series"])
+        for field in ("placed", "completed", "removed"):
+            bins: dict[int, int] = {}
+            for entry in series["series"]:
+                for index, count in entry[field]:
+                    bins[index] = bins.get(index, 0) + count
+            assert dict(one[field]) == bins, field
+
+        def by_day(rows, fields):
+            out: dict[str, list[int]] = {}
+            for row in rows:
+                acc = out.setdefault(row["day"], [0] * len(fields))
+                for i, field in enumerate(fields):
+                    acc[i] += row[field]
+            return out
+
+        assert all(row["cluster"] is None for row in summed_days["activity"] + summed_days["carry"])
+        activity = ("started", "completed", "removed", "changed")
+        assert by_day(summed_days["activity"], activity) == by_day(days["activity"], activity)
+        assert by_day(summed_days["carry"], ("placed", "active")) == by_day(days["carry"], ("placed", "active"))
+
+        def cohorts(rows):
+            out: dict[str, list] = {}
+            for row in rows:
+                entry = out.setdefault(row["day"], [0, {}])
+                entry[0] += row["queued"]
+                for day, states in row["asOf"].items():
+                    prior = entry[1].get(day, (0, 0, 0, 0))
+                    entry[1][day] = tuple(a + b for a, b in zip(prior, states))
+            return out
+
+        assert cohorts(summed_days["cohorts"]) == cohorts(days["cohorts"])
+        assert summed_days["counted"] == days["counted"]
+
+    def test_cluster_count_unions_history_and_the_live_queue(self, monkeypatch):
+        monkeypatch.setattr(_util, "CACHE_SECONDS", 0)
+        live = [(20, 0, self.week.start_sec, 1, None, self.week.start_sec, None),
+                (21, 0, self.week.start_sec, 1, None, self.week.start_sec, None)]
+
+        def answer(sql, params):
+            if f"FROM {_util.JOBS_TABLE}" in sql:
+                return live
+            if sql.startswith("SELECT ClusterId, ProcId FROM"):
+                return []
+            return [(9, 4), (20, 3)]
+
+        calls = self._fake_db(monkeypatch, answer)
+
+        count = asyncio.run(_util.build_cluster_count("alice", "2026-08-28", "2026-09-04"))
+
+        assert count["clusters"] == 3, "9 from history, 21 from the queue, 20 from both"
+        assert count["limit"] == _util.CLUSTER_DETAIL_LIMIT
+        [grouped] = [sql for sql, _ in calls if "GROUP BY ClusterId" in sql]
+        assert "QDate < ?" in grouped
+
     @staticmethod
-    def _user_day_answer(main, memory, disk):
-        """Answer each of a user day's three queries from its own canned rows."""
+    def _user_day_answer(main, memory, disk, clusters=()):
+        """Answer each of a user day's four queries from its own canned rows."""
         def answer(sql, params):
             if "RequestMemory" in sql:
                 return memory
             if "RequestDisk" in sql:
                 return disk
+            if "ClusterId" in sql:
+                return list(clusters)
             return main
         return answer
 
@@ -1005,6 +1158,15 @@ class TestHistoryFolding:
         assert alice["cpusRequested"] == 8
         assert "None" not in day["owners"]
         assert day["dropped"] == 30, "the merged row marks the range truncated"
+
+    def test_a_user_day_keeps_each_owners_cluster_ids(self, monkeypatch):
+        main = [("alice", 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)]
+        clusters = [("alice", 7, 2), ('"alice"', 5, 1), ("bob", 9, 1), (None, 11, 1)]
+        self._fake_db(monkeypatch, self._user_day_answer(main, [("alice", 1)], [("alice", 1)], clusters))
+
+        day = asyncio.run(_util.fetch_user_day(date(2026, 8, 28)))
+
+        assert {owner: list(ids) for owner, ids in day["clusters"].items()} == {"alice": [5, 7], "bob": [9]}
 
     def test_a_request_that_could_not_be_summed_leaves_out_that_resource_only(self, monkeypatch):
         main = [("alice", 12, 0, 0, 0, 0, 3600, 50, 40, 5, 2048 * 1024, 10, 8)]

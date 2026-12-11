@@ -163,11 +163,11 @@ CACHE_MAX_ENTRIES = 64
 # over the whole range. One day of ap2001's history answers in about a second,
 # and days tile an arbitrary range exactly, which whole weeks cannot.
 #
-# The decomposition only holds because every figure in the table is a sum or a
-# count, which merge across days exactly. It is the reason there is no median
-# runtime and no distinct-cluster count here: percentiles and cardinality cannot
-# be added up from partials, and computing them range-wide would cost more than
-# the rest of the table put together.
+# The decomposition only holds because every figure in the table merges across
+# days exactly: sums and counts add, and the clusters column is counted from the
+# union of each day's ClusterIds. It is the reason there is no median runtime
+# here: percentiles cannot be built up from partials, and computing them
+# range-wide would cost more than the rest of the table put together.
 #
 # A day that has ended is settled: history may still receive a straggler, but not
 # enough to be worth re-reading every minute. Ranges overlap constantly, so a
@@ -436,17 +436,56 @@ async def db_query(sql: str, params: Sequence[Any] = ()) -> list[tuple]:
     return rows
 
 
-# Grouping by these three stays on the archive's columnar path; see "What it
-# costs" in the module note.
-_TERMINAL_KEYS = (
-    f"ClusterId, time_bucket(QDate, '{BUCKET}'), time_bucket(EnteredCurrentStatus, '{BUCKET}')"
-)
-# Start times put a query on the per-record path, so only the day summary, which
-# cannot do without them, asks for these.
-_STARTED_KEYS = (
-    f"ClusterId, JobStatus, time_bucket(QDate, '{BUCKET}'), "
-    f"time_bucket(JobStartDate, '{BUCKET}'), time_bucket(EnteredCurrentStatus, '{BUCKET}')"
-)
+# The cluster every job is filed under when a payload is asked for without
+# per-cluster detail. HTCondor numbers clusters from 1, so 0 can never collide
+# with a real one; it is published as null (see _published_cluster).
+ALL_CLUSTERS = 0
+
+
+def _cluster_key(by_cluster: bool) -> str:
+    """The ClusterId group key, or nothing when every cluster is summed together.
+
+    Leaving the key out rather than summing afterwards is the point: an owner
+    with tens of thousands of clusters otherwise gets that many times the rows
+    back from every statement, and a payload just as many times larger.
+    """
+    return "ClusterId, " if by_cluster else ""
+
+
+def _terminal_keys(by_cluster: bool) -> str:
+    """Grouping by these (three at most) stays on the archive's columnar path;
+    see "What it costs" in the module note."""
+    return (
+        f"{_cluster_key(by_cluster)}time_bucket(QDate, '{BUCKET}'), "
+        f"time_bucket(EnteredCurrentStatus, '{BUCKET}')"
+    )
+
+
+def _started_keys(by_cluster: bool) -> str:
+    """Start times put a query on the per-record path, so only the day summary,
+    which cannot do without them, asks for these."""
+    return (
+        f"{_cluster_key(by_cluster)}JobStatus, time_bucket(QDate, '{BUCKET}'), "
+        f"time_bucket(JobStartDate, '{BUCKET}'), time_bucket(EnteredCurrentStatus, '{BUCKET}')"
+    )
+
+
+def _split_cluster(row: tuple, by_cluster: bool) -> tuple[Optional[int], tuple]:
+    """A grouped row's cluster and the rest of it. Without per-cluster detail
+    there is no ClusterId column, and every row belongs to ALL_CLUSTERS."""
+    if by_cluster:
+        return _as_int(row[0]), row[1:]
+    return ALL_CLUSTERS, row
+
+
+def _published_cluster(cluster: int, by_cluster: bool) -> Optional[int]:
+    """A cluster as the payload names it: null when clusters were summed."""
+    return cluster if by_cluster else None
+
+
+def _live_cluster(job: dict, by_cluster: bool) -> Optional[int]:
+    """The cluster a live job is filed under."""
+    return _as_int(job.get("ClusterId")) if by_cluster else ALL_CLUSTERS
 
 
 def _owner_history(owner: str, calendar: Calendar, snapshot: int) -> tuple[str, list[Any]]:
@@ -474,7 +513,7 @@ def _owner_history(owner: str, calendar: Calendar, snapshot: int) -> tuple[str, 
 
 
 async def fetch_terminal_groups(
-    owner: str, calendar: Calendar, snapshot: int
+    owner: str, calendar: Calendar, snapshot: int, by_cluster: bool = True
 ) -> dict[tuple[int, bool, int, int], int]:
     """Finished jobs open inside the window, counted by (cluster, removed,
     queued hour, ended hour).
@@ -483,22 +522,25 @@ async def fetch_terminal_groups(
     JobStatus, because a fourth group key falls off the columnar path. The end is
     EnteredCurrentStatus for both: on a terminal record it is when the job reached
     that state, and unlike CompletionDate it is set on removed jobs too.
+
+    Without by_cluster every group is filed under ALL_CLUSTERS.
     """
     where, params = _owner_history(owner, calendar, snapshot)
+    keys = _terminal_keys(by_cluster)
 
     async def one(removed: bool) -> tuple[bool, list[tuple]]:
         status = f"JobStatus {'==' if removed else '!='} {REMOVED_STATUS}"
         rows = await db_query(
-            f"SELECT {_TERMINAL_KEYS}, COUNT(*) FROM {HISTORY_TABLE} "
-            f"WHERE {where} && {status} GROUP BY {_TERMINAL_KEYS}",
+            f"SELECT {keys}, COUNT(*) FROM {HISTORY_TABLE} "
+            f"WHERE {where} && {status} GROUP BY {keys}",
             params,
         )
         return removed, rows
 
     groups: dict[tuple[int, bool, int, int], int] = {}
     for removed, rows in await asyncio.gather(one(True), one(False)):
-        for cluster_id, queued_at, ended_at, count in rows:
-            cluster = _as_int(cluster_id)
+        for row in rows:
+            cluster, (queued_at, ended_at, count) = _split_cluster(row, by_cluster)
             if cluster is None or not count or not calendar.open_inside(queued_at, ended_at):
                 continue
             key = (cluster, removed, int(queued_at), int(ended_at))
@@ -507,22 +549,24 @@ async def fetch_terminal_groups(
 
 
 async def fetch_started_groups(
-    owner: str, calendar: Calendar, snapshot: int
+    owner: str, calendar: Calendar, snapshot: int, by_cluster: bool = True
 ) -> dict[tuple[int, bool, int, int, int], int]:
     """Finished jobs that ever ran, counted by (cluster, removed, queued hour,
     started hour, ended hour).
 
     time_bucket drops a record whose JobStartDate is undefined, so jobs that
-    never ran are not here; never_started recovers them.
+    never ran are not here; never_started recovers them. Without by_cluster
+    every group is filed under ALL_CLUSTERS.
     """
     where, params = _owner_history(owner, calendar, snapshot)
+    keys = _started_keys(by_cluster)
     rows = await db_query(
-        f"SELECT {_STARTED_KEYS}, COUNT(*) FROM {HISTORY_TABLE} WHERE {where} GROUP BY {_STARTED_KEYS}",
+        f"SELECT {keys}, COUNT(*) FROM {HISTORY_TABLE} WHERE {where} GROUP BY {keys}",
         params,
     )
     groups: dict[tuple[int, bool, int, int, int], int] = {}
-    for cluster_id, status, queued_at, started_at, ended_at, count in rows:
-        cluster = _as_int(cluster_id)
+    for row in rows:
+        cluster, (status, queued_at, started_at, ended_at, count) = _split_cluster(row, by_cluster)
         if cluster is None or not count or not calendar.open_inside(queued_at, ended_at):
             continue
         key = (cluster, _as_int(status) == REMOVED_STATUS, int(queued_at), int(started_at), int(ended_at))
@@ -939,7 +983,8 @@ async def cached_day(key: tuple, ttl: float, build: Callable[[], Awaitable[Any]]
 
 
 async def fetch_week_history(
-    owner: str, calendar: Calendar, snapshot: int, live_jobs: dict[str, dict]
+    owner: str, calendar: Calendar, snapshot: int, live_jobs: dict[str, dict],
+    by_cluster: bool = True,
 ) -> tuple[dict[tuple[int, bool, int, int], int], dict[int, dict[str, int]]]:
     """The terminal groups and history's batch names for one window, read once
     for both endpoints.
@@ -958,8 +1003,14 @@ async def fetch_week_history(
 
     Callers must treat what comes back as read-only, since the other endpoint
     reads the same objects.
+
+    Without by_cluster the batch names are not asked for at all: batches are
+    groups of clusters, and with clusters summed together there is nothing to
+    group.
     """
     async def build() -> tuple[dict, dict]:
+        if not by_cluster:
+            return await fetch_terminal_groups(owner, calendar, snapshot, by_cluster=False), {}
         terminal, batch_rows = await asyncio.gather(
             fetch_terminal_groups(owner, calendar, snapshot),
             fetch_window_batches(owner, calendar, snapshot),
@@ -969,7 +1020,8 @@ async def fetch_week_history(
         return terminal, batches
 
     return await _cached_in(
-        _week_cache, _week_cache_locks, ("week", owner, calendar.start_sec, calendar.end_sec, snapshot),
+        _week_cache, _week_cache_locks,
+        ("week", owner, calendar.start_sec, calendar.end_sec, snapshot, by_cluster),
         CACHE_SECONDS, WEEK_CACHE_MAX_ENTRIES, build,
     )
 
@@ -1026,6 +1078,7 @@ def _sources(live_jobs: int, errors: list[str]) -> dict:
 async def build_job_series(
     owner: str, days_back: int, bin_hours: int,
     start: Optional[str] = None, end: Optional[str] = None,
+    by_cluster: bool = True,
 ) -> dict:
     """Per-cluster placements and terminal transitions, binned across the window.
 
@@ -1033,6 +1086,10 @@ async def build_job_series(
     census of any day needs: of every job in play that day (active when it
     opened, plus placed so far), how many are still active, completed, or
     removed. The day slicing, running sums and percentages are the client's.
+
+    Without by_cluster there is one series, with a null cluster, covering every
+    job: every figure here is a count, so it is exactly the sum of the
+    per-cluster ones.
 
     Needs no start times, so every history query here stays on the fast path.
     """
@@ -1057,14 +1114,17 @@ async def build_job_series(
 
     # The queue first: its read time is the snapshot history is bounded by.
     live_jobs, live_errors, snapshot = await fetch_live_jobs(owner, calendar)
-    terminal, history_batch_tally = await fetch_week_history(owner, calendar, snapshot, live_jobs)
+    terminal, history_batch_tally = await fetch_week_history(
+        owner, calendar, snapshot, live_jobs, by_cluster
+    )
 
     # 1. Live queue: the only source for jobs that have not finished.
     for job in live_jobs.values():
-        cluster = _as_int(job.get("ClusterId"))
+        cluster = _live_cluster(job, by_cluster)
         if cluster is None:
             continue
-        note_batch(batch_tally, cluster, job.get("JobBatchName"), 1)
+        if by_cluster:
+            note_batch(batch_tally, cluster, job.get("JobBatchName"), 1)
         entry = series_for(cluster)
         placed_bin = calendar.bin_index(job.get("QDate"))
         queued_at = _as_seconds(job.get("QDate"))
@@ -1105,13 +1165,14 @@ async def build_job_series(
     series = []
     for cluster, entry, total in ranked:
         batch_id, batch_name = publish_batch(batch_of.get(cluster, NO_BATCH))
-        member = members.setdefault(
-            batch_id, {"id": batch_id, "name": batch_name, "total": 0, "clusters": set()}
-        )
-        member["total"] += total
-        member["clusters"].add(cluster)
+        if by_cluster:
+            member = members.setdefault(
+                batch_id, {"id": batch_id, "name": batch_name, "total": 0, "clusters": set()}
+            )
+            member["total"] += total
+            member["clusters"].add(cluster)
         series.append({
-            "cluster": cluster,
+            "cluster": _published_cluster(cluster, by_cluster),
             "batch": batch_id,
             "total": total,
             "openingActive": entry["openingActive"],
@@ -1129,6 +1190,7 @@ async def build_job_series(
         "days": calendar.days,
         "binHours": calendar.bin_hours,
         "binsPerDay": calendar.bins_per_day,
+        "byCluster": by_cluster,
         "series": series,
         "batches": build_batch_list(members),
         "sources": _sources(len(live_jobs), live_errors),
@@ -1159,8 +1221,10 @@ class _DayAggregator:
           transitions that happened on `day`, whatever day the job was queued.
     """
 
-    def __init__(self, calendar: Calendar):
+    def __init__(self, calendar: Calendar, by_cluster: bool = True):
         self.calendar = calendar
+        # False files every job under ALL_CLUSTERS and publishes it as null.
+        self.by_cluster = by_cluster
         self.D = len(calendar)
         self.cluster_slot: dict[int, int] = {}
         self.cluster_ids: list[int] = []
@@ -1403,6 +1467,7 @@ class _DayAggregator:
         carry: list[dict] = []
 
         for cluster_id, slot in order:
+            published = _published_cluster(cluster_id, self.by_cluster)
             totals = self.cohort_totals[slot]
             cluster_total = 0
             first_day: Optional[str] = None
@@ -1427,7 +1492,7 @@ class _DayAggregator:
                     for day in range(queue_day, D)
                 }
                 cohorts.append({
-                    "cluster": cluster_id,
+                    "cluster": published,
                     "day": days[queue_day],
                     "queued": queued,
                     "asOf": as_of,
@@ -1439,7 +1504,7 @@ class _DayAggregator:
             for queue_key, queued in sorted(self.pre_totals[slot].items()):
                 states = self.pre_states[slot][queue_key]
                 cohorts.append({
-                    "cluster": cluster_id,
+                    "cluster": published,
                     "day": queue_key,
                     "queued": queued,
                     "asOf": {
@@ -1464,7 +1529,7 @@ class _DayAggregator:
                     continue
                 base = day * FLOW_COUNT
                 activity_rows.append({
-                    "cluster": cluster_id,
+                    "cluster": published,
                     "day": days[day],
                     "started": started,
                     "completed": completed,
@@ -1491,7 +1556,7 @@ class _DayAggregator:
             # resolves to "before the window".
             if self.start_placed[slot] or self.start_active[slot]:
                 carry.append({
-                    "cluster": cluster_id,
+                    "cluster": published,
                     "day": WINDOW_START_DAY,
                     "placed": self.start_placed[slot],
                     "active": self.start_active[slot],
@@ -1501,11 +1566,16 @@ class _DayAggregator:
             for day in range(D):
                 if end_placed[day] or end_active[day]:
                     carry.append({
-                        "cluster": cluster_id,
+                        "cluster": published,
                         "day": days[day],
                         "placed": end_placed[day],
                         "active": end_active[day],
                     })
+
+            # Without per-cluster detail there is no cluster to list or to
+            # group into a batch: the one entry stands for all of them.
+            if not self.by_cluster:
+                continue
 
             batch_id, batch_name = publish_batch(batch_of.get(cluster_id, NO_BATCH))
             member = members.setdefault(
@@ -1535,6 +1605,7 @@ class _DayAggregator:
             # Hold is intentionally not a state; see the note at the top of this
             # module.
             "states": list(STATE_NAMES),
+            "byCluster": self.by_cluster,
             "clusters": clusters,
             "batches": build_batch_list(members),
             "cohorts": cohorts,
@@ -1549,6 +1620,7 @@ class _DayAggregator:
 async def build_job_day_summary(
     owner: str, days_back: int,
     start: Optional[str] = None, end: Optional[str] = None,
+    by_cluster: bool = True,
 ) -> dict:
     """Per-day cohort censuses, transition counts and flow edges for the window.
 
@@ -1561,21 +1633,26 @@ async def build_job_day_summary(
     it -- terminal if the end is on or before D, else running if the start is,
     else queued. Asking for start hours is the one slow query in this module (see
     "What it costs"); the others run alongside it.
+
+    Without by_cluster every cohort, activity row and carry row covers every
+    job, with a null cluster. All of them are counts, so they are exactly the
+    sums of the per-cluster rows; what is lost is only the ability to pick one
+    cluster or batch out of them.
     """
     calendar = (
         build_calendar_for_range(start, end, DEFAULT_BIN_HOURS)
         if start and end
         else build_calendar(days_back, DEFAULT_BIN_HOURS)
     )
-    aggregator = _DayAggregator(calendar)
+    aggregator = _DayAggregator(calendar, by_cluster)
 
     # The queue first: its read time is the snapshot history is bounded by.
     live_jobs, live_errors, snapshot = await fetch_live_jobs(owner, calendar)
     # Start times are the one thing only the day summary asks for, so that
     # statement runs alongside the ones shared with the series.
     (terminal, history_batch_tally), started = await asyncio.gather(
-        fetch_week_history(owner, calendar, snapshot, live_jobs),
-        fetch_started_groups(owner, calendar, snapshot),
+        fetch_week_history(owner, calendar, snapshot, live_jobs, by_cluster),
+        fetch_started_groups(owner, calendar, snapshot, by_cluster),
     )
 
     # 1. Finished jobs that ran.
@@ -1618,7 +1695,7 @@ async def build_job_day_summary(
 
     # 3. Whatever is still only in the queue.
     for job in live_jobs.values():
-        cluster = _as_int(job.get("ClusterId"))
+        cluster = _live_cluster(job, by_cluster)
         if cluster is None:
             continue
         status = _as_int(job.get("JobStatus"))
@@ -1628,7 +1705,8 @@ async def build_job_day_summary(
         # Clamped for the same reason as the finished jobs: a past window can
         # hold a job that only started after it closed.
         started_day = calendar.day_index_clamped(started_at)
-        note_batch(aggregator.batch_tally, cluster, job.get("JobBatchName"), 1)
+        if by_cluster:
+            note_batch(aggregator.batch_tally, cluster, job.get("JobBatchName"), 1)
         aggregator.add(
             cluster,
             calendar.day_index(job.get("QDate")),
@@ -1657,6 +1735,45 @@ async def build_job_day_summary(
     )
     sources["condorQ"]["stillQueued"] = len(live_jobs)
     return aggregator.to_payload(owner, sources)
+
+
+# --- Cluster count ------------------------------------------------------------
+
+# Above this many clusters in the month on screen, the viewer stops asking for
+# per-cluster detail and draws every job as one. The work behind both payloads
+# -- rows from htcondordb, payload size, the browser's merge -- grows with the
+# cluster count, and past this point the page slows to a crawl. Sent with every
+# count, so the viewer has no copy of its own to drift out of step.
+CLUSTER_DETAIL_LIMIT = int(os.environ.get("JOB_CLUSTER_DETAIL_LIMIT", "1000"))
+
+
+async def build_cluster_count(owner: str, start: str, end: str) -> dict:
+    """How many clusters the owner had open at some point in [start, end).
+
+    The same selection as the calendar's windows (see _owner_history and
+    live_ads_in_window): finished jobs from history, plus whatever is still in
+    the live queue. A single ClusterId group key keeps the statement on the
+    columnar path, and the live queue is the cached read the calendar's own
+    requests share.
+
+    A count is not a sum across windows -- a cluster open in two weeks is one
+    cluster -- so this is asked for the whole range at once rather than added
+    up out of the weekly answers.
+    """
+    calendar = build_calendar_for_range(start, end, DEFAULT_BIN_HOURS)
+    live_jobs, _, snapshot = await fetch_live_jobs(owner, calendar)
+    where, params = _owner_history(owner, calendar, snapshot)
+    rows = await db_query(
+        f"SELECT ClusterId, COUNT(*) FROM {HISTORY_TABLE} WHERE {where} GROUP BY ClusterId",
+        params,
+    )
+    clusters = {_as_int(cluster_id) for cluster_id, _ in rows}
+    clusters.update(_as_int(job.get("ClusterId")) for job in live_jobs.values())
+    clusters.discard(None)
+    return {
+        "owner": owner, "start": start, "end": end,
+        "clusters": len(clusters), "limit": CLUSTER_DETAIL_LIMIT,
+    }
 
 
 # --- A range of days, by user -------------------------------------------------
@@ -1730,8 +1847,9 @@ def day_cache_ttl(day: date) -> float:
 # The per-user figures a day contributes. Every one is a count or a sum, both of
 # which add across any number of days exactly -- that is what lets a range be
 # assembled out of cached days. Anything that cannot be merged this way (a median,
-# a percentile, a distinct count) does not belong in this table: it would have to
-# be asked for range-wide, which costs more than everything here combined.
+# a percentile) does not belong in this table: it would have to be asked for
+# range-wide, which costs more than everything here combined. The one distinct
+# count, clusters, merges as a union of sets instead (see _USER_DAY_CLUSTERS_SQL).
 #
 _DAY_COUNTS = ("removed", "held", "failed", "retried")
 _DAY_SUMS = (
@@ -1793,6 +1911,13 @@ _USER_DAY_REQUESTS = {
     "diskRequested": ("diskUsed", f"SELECT Owner, SUM(RequestDisk) {_USER_DAY_WHERE}"),
 }
 
+# The clusters each owner finished a job in, for the clusters column. A distinct
+# count does not add across days, but the sets it is counted from do: a range's
+# clusters are the union of its days'. So each day keeps the ClusterIds
+# themselves, and the range counts their union. Two group keys, both on every
+# record, so the statement stays on the columnar path.
+_USER_DAY_CLUSTERS_SQL = f"SELECT Owner, ClusterId, COUNT(*) {_USER_DAY_WHERE}, ClusterId"
+
 KIB_PER_MB = 1024
 
 
@@ -1838,8 +1963,9 @@ async def fetch_user_day(day: date) -> dict:
     """
     start_sec = _midnight(day)
     params = [start_sec, start_sec, _midnight(day + timedelta(days=1))]
-    rows, *request_rows = await asyncio.gather(
+    rows, cluster_rows, *request_rows = await asyncio.gather(
         db_query(_USER_DAY_SQL, params),
+        db_query(_USER_DAY_CLUSTERS_SQL, params),
         *(db_query(sql, params) for _, sql in _USER_DAY_REQUESTS.values()),
     )
 
@@ -1876,10 +2002,20 @@ async def fetch_user_day(day: date) -> dict:
                 day, requested, ", ".join(sorted(unknown)), used,
             )
 
+    # Held as sorted int64 arrays rather than sets: a busy day runs to tens of
+    # thousands of clusters, and the day cache holds hundreds of days.
+    cluster_sets: dict[str, set[int]] = {}
+    for owner, cluster_id, _ in cluster_rows:
+        owner = _owner_name(owner)
+        cluster = _as_int(cluster_id)
+        if owner is not None and cluster is not None:
+            cluster_sets.setdefault(owner, set()).add(cluster)
+    clusters = {owner: array("q", sorted(ids)) for owner, ids in cluster_sets.items()}
+
     if dropped:
         logger.warning("User day %s: %d jobs came back with no Owner and were left out", day, dropped)
     logger.info("User day %s: %d owners", day, len(owners))
-    return {"owners": owners, "dropped": dropped}
+    return {"owners": owners, "clusters": clusters, "dropped": dropped}
 
 
 def _ratio(numerator: float, denominator: float) -> Optional[float]:
@@ -1904,12 +2040,13 @@ def _gb(kib: Optional[float]) -> Optional[float]:
     return None if kib is None else kib / KIB_PER_GB
 
 
-def _user_row(owner: str, totals: dict[str, Any]) -> dict:
+def _user_row(owner: str, totals: dict[str, Any], clusters: int) -> dict:
     jobs = totals["jobs"]
     slot_seconds = totals["slotSeconds"]
     return {
         "owner": owner,
         "jobs": int(jobs),
+        "clusters": clusters,
         "coreHours": slot_seconds / 3600.0,
         "removed": int(totals["removed"]),
         "removedPct": _ratio(totals["removed"], jobs) or 0.0,
@@ -1970,13 +2107,19 @@ async def build_user_range_summary(start: str, end: str) -> dict:
     results = await asyncio.gather(*(one(day) for day in days))
 
     merged: dict[str, dict[str, Any]] = {}
+    clusters: dict[str, set[int]] = {}
     truncated = False
     for result in results:
         truncated = truncated or bool(result["dropped"])
         for owner, totals in result["owners"].items():
             _merge_totals(merged.setdefault(owner, _empty_totals()), totals)
+        for owner, ids in result.get("clusters", {}).items():
+            clusters.setdefault(owner, set()).update(ids)
 
-    rows = [_user_row(owner, totals) for owner, totals in merged.items()]
+    rows = [
+        _user_row(owner, totals, len(clusters.get(owner, ())))
+        for owner, totals in merged.items()
+    ]
     rows.sort(key=lambda row: (-row["jobs"], row["owner"]))
 
     return {

@@ -1,6 +1,6 @@
 """Job history for the job viewer.
 
-Three endpoints, because the viewer asks three different questions and they have
+Four endpoints. The first three answer genuinely different questions and have
 genuinely different shapes:
 
   GET /jobs/users        one row per user who finished a job in a date range,
@@ -14,6 +14,9 @@ genuinely different shapes:
                          day) cohort, what became of it by the end of every later
                          day, plus that day's transition counts and the flow
                          edges between states.
+  GET /jobs/cluster-count  how many clusters an owner had in a range. Both
+                         payloads above take by_cluster=false to sum every
+                         cluster together, and this is what says when to.
 
 The second could in principle be expressed as parameters on the first, but only
 by inventing a query language for a shape nothing else asks for, so it stays its
@@ -37,6 +40,7 @@ from userapp.api.routes.jobs._util import (
     DEFAULT_BIN_HOURS,
     DEFAULT_DAYS_BACK,
     MAX_DAYS_BACK,
+    build_cluster_count,
     build_job_day_summary,
     build_job_series,
     build_user_range_summary,
@@ -49,7 +53,7 @@ from userapp.api.routes.security import (
     get_user_from_cookie,
     is_admin,
 )
-from userapp.core.schemas.jobs import JobDaySummary, JobSeries, UserRangeSummary
+from userapp.core.schemas.jobs import ClusterCount, JobDaySummary, JobSeries, UserRangeSummary
 from userapp.db import session_generator
 
 router = APIRouter(
@@ -86,6 +90,12 @@ _RANGE_DESCRIPTION = (
     "days leading up to today. `end` is exclusive, matching /jobs/users, so the "
     "same pair of dates can be passed straight through from the table."
 )
+_BY_CLUSTER_DESCRIPTION = (
+    "Break the answer down by cluster. False sums every cluster into one row per "
+    "day or bin, with a null cluster and no batches: the same totals, at a cost "
+    "that no longer grows with the number of clusters. /jobs/cluster-count says "
+    "when to ask for that."
+)
 _START_DESCRIPTION = "First day to report, as YYYY-MM-DD. Inclusive."
 _END_DESCRIPTION = (
     "Day to stop at, as YYYY-MM-DD. Exclusive, so consecutive ranges tile "
@@ -103,6 +113,7 @@ async def get_job_series(
         default=DEFAULT_BIN_HOURS,
         description=f"Width of each bin in hours; must divide 24. One of {list(ALLOWED_BIN_HOURS)}.",
     ),
+    by_cluster: bool = Query(default=True, description=_BY_CLUSTER_DESCRIPTION),
     session=Depends(session_generator),
     user_token=Depends(get_user_from_cookie),
     admin=Depends(is_admin),
@@ -126,8 +137,8 @@ async def get_job_series(
 
     netid, _ = await resolve_owner(session, owner, user_token, admin)
     return await cached(
-        ("series", netid, days_back, bin_hours, start, end),
-        lambda: build_job_series(netid, days_back, bin_hours, start, end),
+        ("series", netid, days_back, bin_hours, start, end, by_cluster),
+        lambda: build_job_series(netid, days_back, bin_hours, start, end, by_cluster),
     )
 
 
@@ -137,6 +148,7 @@ async def get_job_day_summary(
     days_back: int = Query(default=DEFAULT_DAYS_BACK, ge=1, le=MAX_DAYS_BACK, description=_DAYS_BACK_DESCRIPTION),
     start: Optional[str] = Query(default=None, description=_RANGE_DESCRIPTION, examples=["2026-07-01"]),
     end: Optional[str] = Query(default=None, description=_RANGE_DESCRIPTION, examples=["2026-08-01"]),
+    by_cluster: bool = Query(default=True, description=_BY_CLUSTER_DESCRIPTION),
     session=Depends(session_generator),
     user_token=Depends(get_user_from_cookie),
     admin=Depends(is_admin),
@@ -153,8 +165,31 @@ async def get_job_day_summary(
 
     netid, _ = await resolve_owner(session, owner, user_token, admin)
     return await cached(
-        ("day-summary", netid, days_back, start, end),
-        lambda: build_job_day_summary(netid, days_back, start, end),
+        ("day-summary", netid, days_back, start, end, by_cluster),
+        lambda: build_job_day_summary(netid, days_back, start, end, by_cluster),
+    )
+
+
+@router.get("/cluster-count")
+async def get_cluster_count(
+    owner: Optional[str] = Query(default=None, description=_OWNER_DESCRIPTION),
+    start: str = Query(description=_START_DESCRIPTION, examples=["2026-07-01"]),
+    end: str = Query(description=_END_DESCRIPTION, examples=["2026-08-01"]),
+    session=Depends(session_generator),
+    user_token=Depends(get_user_from_cookie),
+    admin=Depends(is_admin),
+) -> ClusterCount:
+    """How many clusters the owner had open at some point in the range, and the
+    count above which the viewer should ask for /jobs/series and
+    /jobs/day-summary with by_cluster=false.
+
+    One cheap statement plus the cached live queue, so the viewer can ask this
+    before deciding how to ask for the expensive payloads.
+    """
+    netid, _ = await resolve_owner(session, owner, user_token, admin)
+    return await cached(
+        ("cluster-count", netid, start, end),
+        lambda: build_cluster_count(netid, start, end),
     )
 
 
