@@ -1,9 +1,5 @@
 from enum import Enum
 
-class RoleEnum(Enum):
-    MEMBER = "MEMBER"
-    PI = "PI"
-
 class PositionEnum(Enum):
     SELECT = "SELECT"
     FACULTY = "FACULTY"
@@ -34,6 +30,24 @@ class EntityManagerEnum(Enum):
     APPLICATION = "APPLICATION" # Default - Userapp manual management
     MANIFEST = "MANIFEST" # Manifest Groups
     MORGRIDGE_AD = "MORGRIDGE_ACTIVE_DIRECTORY"
+
+class AuditActionEnum(Enum):
+    """What an audit_log row records. Names equal values: the database enum stores the name."""
+    member_added = "member_added"
+    member_removed = "member_removed"
+    group_created = "group_created"
+    group_deleted = "group_deleted"
+    owner_group_changed = "owner_group_changed"
+    # A row was updated; details.changes holds the old and new value of each changed column
+    metadata_changed = "metadata_changed"
+    # A row was inserted or deleted outside the group tables; details.values holds its columns
+    row_created = "row_created"
+    row_deleted = "row_deleted"
+    # Session events: they change no row
+    login = "login"
+    logout = "logout"
+    impersonation_started = "impersonation_started"
+    impersonation_stopped = "impersonation_stopped"
 
 # I decided against using this so I could set the values in just the UI
 # Keeping it here just incase
