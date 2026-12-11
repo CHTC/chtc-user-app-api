@@ -1104,6 +1104,31 @@ class TestHistoryFolding:
         assert cohorts(summed_days["cohorts"]) == cohorts(days["cohorts"])
         assert summed_days["counted"] == days["counted"]
 
+    @pytest.mark.parametrize("builder", ["series", "day-summary"])
+    def test_a_window_over_the_cluster_limit_is_refused_before_start_times(self, monkeypatch, builder):
+        # The week holds clusters 9, 10, 11 and 20; a limit of 3 is one short.
+        monkeypatch.setattr(_util, "CLUSTER_DETAIL_LIMIT", 3)
+        monkeypatch.setattr(_util, "CACHE_SECONDS", 0)
+        calls = self._one_week_of_history(monkeypatch)
+        build = {
+            "series": lambda: _util.build_job_series("alice", 7, 24, start="2026-08-28", end="2026-09-04"),
+            "day-summary": lambda: _util.build_job_day_summary("alice", 7, start="2026-08-28", end="2026-09-04"),
+        }[builder]
+
+        with pytest.raises(HTTPException) as refused:
+            asyncio.run(build())
+
+        assert refused.value.status_code == 507
+        assert "4 clusters" in refused.value.detail
+        assert not any("time_bucket(JobStartDate" in sql for sql, _ in calls), "the slow statement is never sent"
+        assert not any("ClusterId >= ?" in sql for sql, _ in calls), "nor the batch lookup"
+
+    def test_summed_payloads_ignore_the_cluster_limit(self, monkeypatch):
+        monkeypatch.setattr(_util, "CLUSTER_DETAIL_LIMIT", 1)
+        (series, days), _ = self._load_one_week_summed(monkeypatch)
+
+        assert series["series"] and days["cohorts"]
+
     def test_cluster_count_unions_history_and_the_live_queue(self, monkeypatch):
         monkeypatch.setattr(_util, "CACHE_SECONDS", 0)
         live = [(20, 0, self.week.start_sec, 1, None, self.week.start_sec, None),

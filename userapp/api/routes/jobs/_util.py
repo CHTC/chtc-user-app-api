@@ -1004,6 +1004,9 @@ async def fetch_week_history(
     Callers must treat what comes back as read-only, since the other endpoint
     reads the same objects.
 
+    Per cluster, a window holding more than CLUSTER_DETAIL_LIMIT clusters is
+    refused here with a 507, which neither endpoint catches.
+
     Without by_cluster the batch names are not asked for at all: batches are
     groups of clusters, and with clusters summed together there is nothing to
     group.
@@ -1015,6 +1018,9 @@ async def fetch_week_history(
             fetch_terminal_groups(owner, calendar, snapshot),
             fetch_window_batches(owner, calendar, snapshot),
         )
+        # Before the batch lookup, which for an owner past the limit scans a
+        # wide ClusterId range, and before either payload is built.
+        refuse_too_many_clusters(owner, calendar, terminal, live_jobs)
         live_clusters = {_as_int(job.get("ClusterId")) for job in live_jobs.values()}
         batches = await history_batches(owner, batch_rows, {key[0] for key in terminal}, live_clusters)
         return terminal, batches
@@ -1648,12 +1654,23 @@ async def build_job_day_summary(
 
     # The queue first: its read time is the snapshot history is bounded by.
     live_jobs, live_errors, snapshot = await fetch_live_jobs(owner, calendar)
-    # Start times are the one thing only the day summary asks for, so that
-    # statement runs alongside the ones shared with the series.
-    (terminal, history_batch_tally), started = await asyncio.gather(
-        fetch_week_history(owner, calendar, snapshot, live_jobs, by_cluster),
-        fetch_started_groups(owner, calendar, snapshot, by_cluster),
-    )
+    if by_cluster:
+        # Per cluster, start times wait for the week's shared statements,
+        # which refuse a window over the cluster limit (see
+        # refuse_too_many_clusters). The start-time statement is the slowest
+        # here, and for an owner past the limit its rows and the cohorts built
+        # from them are what exhaust this process.
+        terminal, history_batch_tally = await fetch_week_history(
+            owner, calendar, snapshot, live_jobs, by_cluster
+        )
+        started = await fetch_started_groups(owner, calendar, snapshot, by_cluster)
+    else:
+        # Summed, the rows are few whatever the cluster count, so start times
+        # run alongside the shared statements.
+        (terminal, history_batch_tally), started = await asyncio.gather(
+            fetch_week_history(owner, calendar, snapshot, live_jobs, by_cluster),
+            fetch_started_groups(owner, calendar, snapshot, by_cluster),
+        )
 
     # 1. Finished jobs that ran.
     for (cluster, removed, queued_at, started_at, ended_at), count in started.items():
@@ -1745,6 +1762,33 @@ async def build_job_day_summary(
 # cluster count, and past this point the page slows to a crawl. Sent with every
 # count, so the viewer has no copy of its own to drift out of step.
 CLUSTER_DETAIL_LIMIT = int(os.environ.get("JOB_CLUSTER_DETAIL_LIMIT", "1000"))
+
+
+def refuse_too_many_clusters(
+    owner: str, calendar: Calendar, terminal: dict, live_jobs: dict[str, dict]
+) -> None:
+    """Refuse a per-cluster payload for a window holding more than
+    CLUSTER_DETAIL_LIMIT clusters, with a 507 the viewer answers by asking
+    again with by_cluster=false.
+
+    The viewer counts before it asks, but this is the guard that does not
+    depend on it: building a per-cluster payload for tens of thousands of
+    clusters takes this process down with it, and every other request along
+    with it. Counted from the terminal groups and the live queue, which the
+    caller already holds, so the check costs no statement of its own.
+    """
+    clusters = {key[0] for key in terminal}
+    clusters.update(_as_int(job.get("ClusterId")) for job in live_jobs.values())
+    clusters.discard(None)
+    if len(clusters) > CLUSTER_DETAIL_LIMIT:
+        raise HTTPException(
+            status_code=507,
+            detail=(
+                f"{owner} has {len(clusters):,} clusters between {calendar.days[0]} and "
+                f"{calendar.days[-1]}, more than the {CLUSTER_DETAIL_LIMIT:,} that can be "
+                "broken down one at a time. Ask again with by_cluster=false."
+            ),
+        )
 
 
 async def build_cluster_count(owner: str, start: str, end: str) -> dict:
