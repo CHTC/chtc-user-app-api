@@ -9,6 +9,7 @@ import uvicorn
 from alembic import command
 from alembic.config import Config as AlembicConfig
 from fastapi import FastAPI
+from fastapi.routing import APIRoute
 from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
 from pydantic_settings import BaseSettings
 from pydantic import ValidationError
@@ -87,6 +88,12 @@ async def setup_engine(a: FastAPI):
     finally:
         await dispose_engine(engine)
 
+def operation_id(route: APIRoute) -> str:
+    """The route function's name, so clients generated from the OpenAPI spec get readable
+    function names (get_users rather than FastAPI's default get_users_users_get)."""
+    return route.name
+
+
 def create_app() -> FastAPI:
 
     # The API is served behind a path prefix (e.g. /api) that it does not know, so the
@@ -96,6 +103,7 @@ def create_app() -> FastAPI:
         servers=[{"url": "."}],
         docs_url=None,
         redoc_url=None,
+        generate_unique_id_function=operation_id,
     )
 
     @app.get("/docs", include_in_schema=False)

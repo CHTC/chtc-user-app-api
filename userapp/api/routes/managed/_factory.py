@@ -54,7 +54,13 @@ def create_managed_router(
     #  Projects                                                            #
     # ------------------------------------------------------------------ #
 
-    @router.put("/projects/{project_id}/users", response_model=List[JoinedProjectView])
+    # Named per manager: both routers are built from this factory, and the name is the
+    # route's OpenAPI operationId, which must be unique
+    @router.put(
+        "/projects/{project_id}/users",
+        response_model=List[JoinedProjectView],
+        name=f"{manager.value.lower()}_sync_project_users",
+    )
     async def sync_project_users(
         project_id: int,
         users: List[ManagedUserProjectPut],
@@ -162,7 +168,11 @@ def create_managed_router(
     #  Groups                                                              #
     # ------------------------------------------------------------------ #
 
-    @router.put("/groups/{group_id}/users", response_model=List[UserGroupView])
+    @router.put(
+        "/groups/{group_id}/users",
+        response_model=List[UserGroupView],
+        name=f"{manager.value.lower()}_sync_group_users",
+    )
     async def sync_group_users(
         group_id: int,
         users: List[ManagedUserGroupPut],
