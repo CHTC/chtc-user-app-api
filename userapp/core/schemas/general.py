@@ -6,7 +6,9 @@ from userapp.core.models.enum import RoleEnum, PositionEnum, FormStatusEnum, For
 
 
 class BaseModel(PydanticBaseModel):
-    model_config = ConfigDict(from_attributes=True)
+    # Responses include every field, defaults too, so the OpenAPI response schemas mark them
+    # all required; request schemas still treat fields with defaults as optional
+    model_config = ConfigDict(from_attributes=True, json_schema_serialization_defaults_required=True)
 
     @model_validator(mode="before")
     @classmethod
