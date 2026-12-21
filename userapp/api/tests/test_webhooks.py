@@ -1,0 +1,193 @@
+import hashlib
+import hmac
+import json
+import random
+
+import pytest
+from httpx import Client
+
+from userapp.api import webhooks
+
+TEST_ENCRYPTION_KEY = "00" * 32
+# Nothing listens here, deliveries in these tests are captured before they are sent
+TEST_URL = "http://127.0.0.1:9/hook"
+
+
+@pytest.fixture
+def encryption_key(monkeypatch):
+    monkeypatch.setenv("WEBHOOK_ENCRYPTION_KEY", TEST_ENCRYPTION_KEY)
+
+
+@pytest.fixture
+def deliveries(monkeypatch) -> list:
+    """Capture deliveries instead of sending them"""
+
+    sent = []
+
+    async def _capture(url, encrypted_token, body):
+        sent.append({"url": url, "encrypted_token": encrypted_token, "body": json.loads(body), "raw_body": body})
+
+    monkeypatch.setattr(webhooks, "send_webhook", _capture)
+    return sent
+
+
+@pytest.fixture
+def webhook_factory(existing_admin_client: Client, encryption_key):
+    """Create webhooks on demand, deleting them after the test so they don't fire in other tests"""
+
+    created = []
+
+    def _create(method: str, route: str, **kwargs) -> dict:
+        r = existing_admin_client.post("/webhooks", json={
+            "method": method,
+            "route": route,
+            "url": f"{TEST_URL}/{random.randint(1, 10000000)}",
+            **kwargs
+        })
+        assert r.status_code == 201, f"Creating a webhook should return a 201 status code, instead got {r.text}"
+        created.append(r.json())
+        return r.json()
+
+    yield _create
+
+    for webhook in created:
+        existing_admin_client.delete(f"/webhooks/{webhook['id']}")
+
+
+class TestWebhookTokens:
+
+    def test_encrypt_round_trip(self, encryption_key):
+        encrypted = webhooks.encrypt_token("receiver-secret")
+        assert encrypted != "receiver-secret"
+        assert webhooks.decrypt_token(encrypted) == "receiver-secret"
+
+    def test_encrypt_requires_key(self, monkeypatch):
+        monkeypatch.delenv("WEBHOOK_ENCRYPTION_KEY", raising=False)
+        with pytest.raises(RuntimeError):
+            webhooks.encrypt_token("receiver-secret")
+
+    def test_encrypt_rejects_short_key(self, monkeypatch):
+        monkeypatch.setenv("WEBHOOK_ENCRYPTION_KEY", "abcd")
+        with pytest.raises(RuntimeError):
+            webhooks.encrypt_token("receiver-secret")
+
+    def test_sign_body_matches_github_format(self):
+        body = b'{"a": 1}'
+        expected = "sha256=" + hmac.new(b"secret", body, hashlib.sha256).hexdigest()
+        assert webhooks.sign_body("secret", body) == expected
+
+
+class TestWebhookRoutes:
+
+    def test_create_webhook_non_admin(self, nonadmin_client: Client):
+        r = nonadmin_client.post("/webhooks", json={"method": "POST", "route": "/groups", "url": TEST_URL})
+        assert r.status_code == 403
+
+    def test_create_webhook_hides_token(self, webhook_factory):
+        webhook = webhook_factory("POST", "/groups", token="receiver-secret", description="Test Webhook")
+        assert webhook["route"] == "/groups"
+        assert webhook["method"] == "POST"
+        assert webhook["description"] == "Test Webhook"
+        assert "token" not in webhook
+
+    def test_create_webhook_stores_token_encrypted(self, existing_admin_client: Client, webhook_factory, deliveries):
+        webhook_factory("POST", "/groups", token="receiver-secret")
+
+        r = existing_admin_client.post("/groups", json={"name": f"Test_Group_{random.randint(1, 10000000)}"})
+        assert r.status_code == 201
+        existing_admin_client.delete(f"/groups/{r.json()['id']}")
+
+        encrypted_token = deliveries[0]["encrypted_token"]
+        assert encrypted_token != "receiver-secret"
+        assert webhooks.decrypt_token(encrypted_token) == "receiver-secret"
+
+    def test_create_webhook_rejects_get(self, existing_admin_client: Client, encryption_key):
+        r = existing_admin_client.post("/webhooks", json={"method": "GET", "route": "/groups", "url": TEST_URL})
+        assert r.status_code == 400
+
+    def test_create_webhook_rejects_unknown_route(self, existing_admin_client: Client, encryption_key):
+        r = existing_admin_client.post("/webhooks", json={"method": "POST", "route": "/does-not-exist", "url": TEST_URL})
+        assert r.status_code == 400
+
+    @pytest.mark.parametrize("route", ["/tokens", "/webhooks"])
+    def test_create_webhook_rejects_blocked_routes(self, existing_admin_client: Client, encryption_key, route):
+        r = existing_admin_client.post("/webhooks", json={"method": "POST", "route": route, "url": TEST_URL})
+        assert r.status_code == 400
+
+    def test_get_webhooks(self, existing_admin_client: Client, webhook_factory):
+        webhook = webhook_factory("POST", "/groups")
+
+        r = existing_admin_client.get("/webhooks")
+        assert r.status_code == 200
+        assert webhook["id"] in [w["id"] for w in r.json()]
+
+        r = existing_admin_client.get(f"/webhooks/{webhook['id']}")
+        assert r.status_code == 200
+        assert r.json()["url"] == webhook["url"]
+
+
+class TestWebhookDelivery:
+
+    def test_post_sends_response_body(self, existing_admin_client: Client, webhook_factory, deliveries):
+        webhook = webhook_factory("POST", "/groups")
+
+        r = existing_admin_client.post("/groups", json={"name": f"Test_Group_{random.randint(1, 10000000)}"})
+        assert r.status_code == 201
+        group = r.json()
+        existing_admin_client.delete(f"/groups/{group['id']}")
+
+        assert len(deliveries) == 1
+        assert deliveries[0]["url"] == webhook["url"]
+        assert deliveries[0]["body"] == {
+            "method": "POST",
+            "route": "/groups",
+            "path": "/groups",
+            "data": group,
+        }
+
+    def test_put_sends_post_mutation_object(self, existing_admin_client: Client, webhook_factory, deliveries, group: dict):
+        webhook_factory("PUT", "/groups/{group_id}")
+
+        r = existing_admin_client.put(f"/groups/{group['id']}", json={"name": f"{group['name']}_renamed"})
+        assert r.status_code == 200
+
+        assert len(deliveries) == 1
+        assert deliveries[0]["body"]["route"] == "/groups/{group_id}"
+        assert deliveries[0]["body"]["path"] == f"/groups/{group['id']}"
+        assert deliveries[0]["body"]["data"]["name"] == f"{group['name']}_renamed"
+
+    def test_delete_sends_pre_delete_object(self, existing_admin_client: Client, webhook_factory, deliveries, group_factory):
+        webhook_factory("DELETE", "/groups/{group_id}")
+        group = group_factory()
+
+        r = existing_admin_client.delete(f"/groups/{group['id']}")
+        assert r.status_code == 204
+
+        assert len(deliveries) == 1
+        assert deliveries[0]["body"]["method"] == "DELETE"
+        assert deliveries[0]["body"]["data"] == group
+
+    def test_only_registered_method_fires(self, existing_admin_client: Client, webhook_factory, deliveries, group: dict):
+        webhook_factory("DELETE", "/groups/{group_id}")
+
+        r = existing_admin_client.put(f"/groups/{group['id']}", json={"name": f"{group['name']}_renamed"})
+        assert r.status_code == 200
+
+        assert deliveries == []
+
+    def test_failed_request_does_not_fire(self, existing_admin_client: Client, webhook_factory, deliveries):
+        webhook_factory("DELETE", "/groups/{group_id}")
+
+        r = existing_admin_client.delete("/groups/999999999")
+        assert r.status_code == 404
+
+        assert deliveries == []
+
+    def test_delivery_failure_is_ignored(self, existing_admin_client: Client, webhook_factory, encryption_key):
+        """With nothing listening at the webhook url the request still succeeds"""
+
+        webhook_factory("POST", "/groups", token="receiver-secret")
+
+        r = existing_admin_client.post("/groups", json={"name": f"Test_Group_{random.randint(1, 10000000)}"})
+        assert r.status_code == 201
+        existing_admin_client.delete(f"/groups/{r.json()['id']}")
