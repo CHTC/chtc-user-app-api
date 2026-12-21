@@ -18,6 +18,7 @@ from starlette.responses import JSONResponse
 
 from userapp.api.routes import all_routers
 from userapp.api.util import user_visible_db_message
+from userapp.api.webhooks import attach_webhooks
 from userapp.db import (
     connect_engine,
     dispose_engine
@@ -61,6 +62,7 @@ class AppSettings(BaseSettings):
     OIDC_CLIENT_SECRET: Optional[str] = None
     SMTP_SERVER: Optional[str] = "smtp.wiscmail.wisc.edu"
     SMTP_PORT: Optional[int] = 587
+    WEBHOOK_ENCRYPTION_KEY: Optional[str] = None
 
 
 settings = AppSettings()
@@ -116,6 +118,15 @@ def create_app() -> FastAPI:
         if db_session:
             await db_session.commit()
         return response
+
+    @app.middleware("http")
+    async def dispatch_webhooks(request: Request, call_next):
+        """
+        Send the request's webhooks once the response is sent. Added after commit_db_session
+        so it wraps it and only sees committed changes.
+        """
+        response = await call_next(request)
+        return await attach_webhooks(request, response)
 
     @app.exception_handler(DBAPIError)
     async def db_error_handler(request: Request, exc: DBAPIError):
