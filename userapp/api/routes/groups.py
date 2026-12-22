@@ -13,7 +13,7 @@ from userapp.api.routes.security import check_is_admin
 from userapp.api.routes._util import _patch_user_group
 from userapp.api.webhooks import set_webhook_data
 from userapp.api.util import list_endpoint, get_one_endpoint, create_one_endpoint, update_one_endpoint, list_select_stmt, \
-    delete_one_endpoint
+    get_one_select_stmt, delete_one_endpoint
 from userapp.core.schemas.general import Relationship, GroupUserView as GroupUserViewSchema, UserGroupView as UserGroupViewSchema
 from userapp.core.schemas.groups import GroupGet, GroupPost, GroupPatch
 from userapp.core.schemas.users import UserGet
@@ -79,14 +79,9 @@ async def add_user_to_group(group_id: int, user: UserGroupPost, session=Depends(
 async def remove_user_from_group(request: Request, group_id: int, user_id: int, session=Depends(session_generator)) -> None:
     """Remove user from a group"""
 
-    group_user = await session.scalar(
-        select(GroupUserView).where(
-            GroupUserView.group_id == group_id,
-            GroupUserView.user_id == user_id
-        )
-    )
-    if group_user is not None:
-        set_webhook_data(request, GroupUserViewSchema, group_user)
+    select_stmt = select(GroupUserView).where(GroupUserView.group_id == group_id, GroupUserView.user_id == user_id)
+    group_user = await get_one_select_stmt(session, select_stmt, detail="User not found in group")
+    set_webhook_data(request, GroupUserViewSchema, group_user)
 
     result = await session.execute(
         delete(UserGroup).where(

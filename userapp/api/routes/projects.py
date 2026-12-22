@@ -106,14 +106,12 @@ async def add_user_to_project(project_id: int, user_project: UserProjectPost, se
 async def remove_user_from_project(request: Request, project_id: int, user_id: int, session=Depends(session_generator)) -> None:
     """Remove user from a project"""
 
-    project_user = await session.scalar(
-        select(JoinedProjectViewTable).where(
-            JoinedProjectViewTable.project_id == project_id,
-            JoinedProjectViewTable.id == user_id
-        )
+    select_stmt = select(JoinedProjectViewTable).where(
+        JoinedProjectViewTable.project_id == project_id,
+        JoinedProjectViewTable.id == user_id
     )
-    if project_user is not None:
-        set_webhook_data(request, JoinedProjectViewSchema, project_user)
+    project_user = await get_one_select_stmt(session, select_stmt, detail="User not found in project")
+    set_webhook_data(request, JoinedProjectViewSchema, project_user)
 
     result = await session.execute(
         delete(UserProject)
@@ -231,16 +229,8 @@ async def update_note_in_project(project_id: int, note_id: int, note: ProjectNot
 async def delete_note_from_project(request: Request, project_id: int, note_id: int, session=Depends(session_generator)):
     """Delete a note from a project"""
 
-    note = await session.scalar(
-        select(NoteTable).join(
-            UserNote, NoteTable.id == UserNote.note_id
-        ).where(
-            UserNote.project_id == project_id,
-            UserNote.note_id == note_id
-        )
-    )
-    if note is not None:
-        set_webhook_data(request, NoteGetFull, note)
+    note = await get_project_note(project_id, note_id, session)
+    set_webhook_data(request, NoteGetFull, note)
 
     await session.execute(
         delete(UserNote)

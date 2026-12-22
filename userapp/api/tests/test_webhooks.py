@@ -167,6 +167,69 @@ class TestWebhookDelivery:
         assert deliveries[0]["body"]["method"] == "DELETE"
         assert deliveries[0]["body"]["data"] == group
 
+    def test_remove_user_from_group_sends_membership(self, existing_admin_client: Client, webhook_factory, deliveries, group: dict, user: dict):
+        webhook_factory("DELETE", "/groups/{group_id}/users/{user_id}")
+        r = existing_admin_client.post(f"/groups/{group['id']}/users", json={"user_id": user["id"]})
+        assert r.status_code == 201
+        group_users = existing_admin_client.get(f"/groups/{group['id']}/users").json()
+        membership = next(u for u in group_users if u["user_id"] == user["id"])
+
+        r = existing_admin_client.delete(f"/groups/{group['id']}/users/{user['id']}")
+        assert r.status_code == 204
+
+        assert len(deliveries) == 1
+        assert deliveries[0]["body"]["data"] == membership
+
+    def test_remove_user_from_project_sends_membership(self, existing_admin_client: Client, webhook_factory, deliveries, project_factory, user: dict):
+        """The user is in another project too, so this also checks the right membership is sent"""
+
+        webhook_factory("DELETE", "/projects/{project_id}/users/{user_id}")
+        project = project_factory()
+        r = existing_admin_client.post(f"/projects/{project['id']}/users", json={
+            "user_id": user["id"],
+            "is_primary": False,
+            "role": "MEMBER"
+        })
+        assert r.status_code == 201, r.text
+        project_users = existing_admin_client.get(f"/projects/{project['id']}/users").json()
+        membership = next(u for u in project_users if u["id"] == user["id"])
+
+        r = existing_admin_client.delete(f"/projects/{project['id']}/users/{user['id']}")
+        assert r.status_code == 204
+
+        assert len(deliveries) == 1
+        assert deliveries[0]["body"]["data"] == membership
+        assert deliveries[0]["body"]["data"]["project_id"] == project["id"]
+
+    def test_delete_note_sends_note(self, existing_admin_client: Client, webhook_factory, deliveries, filled_out_project: dict):
+        webhook_factory("DELETE", "/projects/{project_id}/notes/{note_id}")
+        r = existing_admin_client.post(f"/projects/{filled_out_project['id']}/notes", json={
+            "note": "Webhook note",
+            "ticket": "12345",
+            "users": [filled_out_project['users'][0]['id']]
+        })
+        assert r.status_code == 201, r.text
+        note = existing_admin_client.get(f"/projects/{filled_out_project['id']}/notes/{r.json()['id']}").json()
+
+        r = existing_admin_client.delete(f"/projects/{filled_out_project['id']}/notes/{note['id']}")
+        assert r.status_code == 204
+
+        assert len(deliveries) == 1
+        assert deliveries[0]["body"]["data"] == note
+
+    @pytest.mark.parametrize("route, path", [
+        ("/groups/{group_id}/users/{user_id}", "/groups/999999999/users/999999999"),
+        ("/projects/{project_id}/users/{user_id}", "/projects/999999999/users/999999999"),
+        ("/projects/{project_id}/notes/{note_id}", "/projects/999999999/notes/999999999"),
+    ])
+    def test_delete_of_missing_item_does_not_fire(self, existing_admin_client: Client, webhook_factory, deliveries, route: str, path: str):
+        webhook_factory("DELETE", route)
+
+        r = existing_admin_client.delete(path)
+        assert r.status_code == 404
+
+        assert deliveries == []
+
     def test_only_registered_method_fires(self, existing_admin_client: Client, webhook_factory, deliveries, group: dict):
         webhook_factory("DELETE", "/groups/{group_id}")
 
