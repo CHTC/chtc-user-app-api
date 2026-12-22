@@ -258,7 +258,6 @@ class TokenPermission(Base):
 class Webhook(Base):
     __tablename__ = 'webhooks'
     __table_args__ = (
-        Index('ix_webhooks_method_route', 'method', 'route'),
         UniqueConstraint('method', 'route', 'url', name='webhooks_distinct'),
     )
     id = Column(Integer, primary_key=True, index=True)

@@ -37,12 +37,10 @@ def upgrade() -> None:
     )
     op.create_index(op.f('ix_webhooks_id'), 'webhooks', ['id'], unique=False)
     op.create_index(op.f('ix_webhooks_created_by'), 'webhooks', ['created_by'], unique=False)
-    op.create_index('ix_webhooks_method_route', 'webhooks', ['method', 'route'], unique=False)
 
 
 def downgrade() -> None:
     """Downgrade schema."""
-    op.drop_index('ix_webhooks_method_route', table_name='webhooks')
     op.drop_index(op.f('ix_webhooks_created_by'), table_name='webhooks')
     op.drop_index(op.f('ix_webhooks_id'), table_name='webhooks')
     op.drop_table('webhooks')
