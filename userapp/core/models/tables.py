@@ -255,6 +255,20 @@ class TokenPermission(Base):
     method = Column(SQLEnum(HttpRequestMethodEnum, name="http_request_method_enum"), nullable=False)
     route = Column(String(255), nullable=False)
 
+class Webhook(Base):
+    __tablename__ = 'webhooks'
+    __table_args__ = (
+        UniqueConstraint('method', 'route', 'url', name='webhooks_distinct'),
+    )
+    id = Column(Integer, primary_key=True, index=True)
+    method = Column(SQLEnum(HttpRequestMethodEnum, name="http_request_method_enum"), nullable=False)
+    route = Column(String(255), nullable=False)
+    url = Column(String(2048), nullable=False)
+    token = Column(Text)  # Encrypted with WEBHOOK_ENCRYPTION_KEY, see userapp.api.webhooks
+    description = Column(String(255))
+    created_by = Column(Integer, ForeignKey('users.id', ondelete="SET NULL"), index=True)
+    created_at = Column(TIMESTAMP, nullable=False, server_default=func.now())
+
 class Access(Base):
     __tablename__ = 'access'
     id = Column(Integer, primary_key=True, index=True)
