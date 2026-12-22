@@ -266,7 +266,7 @@ class Webhook(Base):
     url = Column(String(2048), nullable=False)
     token = Column(Text)  # Encrypted with WEBHOOK_ENCRYPTION_KEY, see userapp.api.webhooks
     description = Column(String(255))
-    created_by = Column(Integer, ForeignKey('users.id', ondelete="CASCADE"), index=True)
+    created_by = Column(Integer, ForeignKey('users.id', ondelete="SET NULL"), index=True)
     created_at = Column(TIMESTAMP, nullable=False, server_default=func.now())
 
 class Access(Base):

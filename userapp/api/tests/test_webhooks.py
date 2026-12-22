@@ -128,6 +128,19 @@ class TestWebhookRoutes:
         assert r.status_code == 200
         assert r.json()["url"] == webhook["url"]
 
+    def test_webhook_outlives_its_creator(self, existing_admin_client: Client, admin_client: Client, admin_user: dict, encryption_key):
+        r = admin_client.post("/webhooks", json={"method": "POST", "route": "/groups", "url": TEST_URL})
+        assert r.status_code == 201, r.text
+        webhook = r.json()
+        assert webhook["created_by"] == admin_user["id"]
+
+        assert existing_admin_client.delete(f"/users/{admin_user['id']}").status_code == 204
+
+        r = existing_admin_client.get(f"/webhooks/{webhook['id']}")
+        existing_admin_client.delete(f"/webhooks/{webhook['id']}")
+        assert r.status_code == 200
+        assert r.json() == {**webhook, "created_by": None}
+
 
 class TestSendWebhook:
 
