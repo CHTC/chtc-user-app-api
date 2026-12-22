@@ -7,7 +7,7 @@ from userapp.db import session_generator
 from userapp.query_parser import get_filter_query_params
 from userapp.api.routes.security import check_is_admin, get_user_from_cookie
 from userapp.api.util import list_endpoint, get_one_endpoint, create_one_endpoint, update_one_endpoint, delete_one_endpoint, \
-    list_select_stmt
+    list_select_stmt, get_one_select_stmt
 from userapp.core.schemas.projects import ProjectGet, ProjectGetFull, ProjectPost, ProjectPatch
 from userapp.api.load_options import project_load_options
 from userapp.core.schemas.user_project import UserProjectPost, UserProjectTableSchema, UserProjectPatch
@@ -158,10 +158,7 @@ async def get_project_note(project_id: int, note_id: int, session=Depends(sessio
         UserNote.project_id == project_id,
         UserNote.note_id == note_id
     )
-    result = await session.scalar(select_stmt)
-    if result is None:
-        raise HTTPException(status_code=404, detail="Note not found in project")
-    return result
+    return await get_one_select_stmt(session, select_stmt, detail="Note not found in project")
 
 
 @router.post("/{project_id}/notes", status_code=201)
