@@ -167,6 +167,37 @@ class TestWebhookDelivery:
         assert deliveries[0]["body"]["method"] == "DELETE"
         assert deliveries[0]["body"]["data"] == group
 
+    def test_add_user_to_group_sends_membership(self, existing_admin_client: Client, webhook_factory, deliveries, group: dict, user: dict):
+        """The response stays a message, the webhook gets the new membership"""
+
+        webhook_factory("POST", "/groups/{group_id}/users")
+
+        r = existing_admin_client.post(f"/groups/{group['id']}/users", json={"user_id": user["id"]})
+        assert r.status_code == 201
+        assert r.json() == {"message": "Users added to group successfully"}
+
+        group_users = existing_admin_client.get(f"/groups/{group['id']}/users").json()
+        assert len(deliveries) == 1
+        assert deliveries[0]["body"]["data"] == next(u for u in group_users if u["user_id"] == user["id"])
+
+    def test_add_user_to_project_sends_membership(self, existing_admin_client: Client, webhook_factory, deliveries, project_factory, user: dict):
+        """The response stays a message, the webhook gets the new membership"""
+
+        webhook_factory("POST", "/projects/{project_id}/users")
+        project = project_factory()
+
+        r = existing_admin_client.post(f"/projects/{project['id']}/users", json={
+            "user_id": user["id"],
+            "is_primary": False,
+            "role": "MEMBER"
+        })
+        assert r.status_code == 201
+        assert r.json() == {"message": f"User {user['id']} added to project {project['id']}"}
+
+        project_users = existing_admin_client.get(f"/projects/{project['id']}/users").json()
+        assert len(deliveries) == 1
+        assert deliveries[0]["body"]["data"] == next(u for u in project_users if u["id"] == user["id"])
+
     def test_remove_user_from_group_sends_membership(self, existing_admin_client: Client, webhook_factory, deliveries, group: dict, user: dict):
         webhook_factory("DELETE", "/groups/{group_id}/users/{user_id}")
         r = existing_admin_client.post(f"/groups/{group['id']}/users", json={"user_id": user["id"]})

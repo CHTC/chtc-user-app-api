@@ -2,8 +2,9 @@
 # Webhooks push the result of a mutating request to the URLs admins register for that route
 # and method (see userapp/api/routes/webhooks.py).
 #
-# A delivery is a JSON POST of {"method", "route", "path", "data"}. data is the response body,
-# or for a DELETE the object as it was before it was deleted. When the webhook has a token the
+# A delivery is a JSON POST of {"method", "route", "path", "data"}. data is the object
+# after the request, or for a DELETE as it was before. It is taken from the response body unless
+# the route records it with set_webhook_data. When the webhook has a token the
 # body is signed with it the way GitHub signs webhooks: X-Hub-Signature-256: sha256=<hex HMAC>.
 #
 # Deliveries run after the transaction commits and the response is sent. Nobody waits on them
@@ -80,8 +81,8 @@ def sign_body(token: str, body: bytes) -> str:
 
 
 def set_webhook_data(request: Request, schema: type[BaseModel], item) -> None:
-    """Record what a DELETE removes, as the route's GET schema shows it, for webhooks on that route.
-    DELETE responses have no body, so each DELETE route records its object before deleting it.
+    """Record the object to send to webhooks on routes whose response body isn't the object:
+    DELETE routes, before deleting it, and routes that only return a message.
     A webhook must never fail the request, so an item that doesn't fit the schema is only logged."""
 
     try:
@@ -136,7 +137,7 @@ async def attach_webhooks(request: Request, response: Response) -> Response:
     if not webhooks:
         return response
 
-    if request.method == "DELETE":
+    if request.method == "DELETE" or hasattr(request.state, "webhook_data"):
         data = getattr(request.state, "webhook_data", None)
     else:
         # Read the body to send it on, then put it back for the client

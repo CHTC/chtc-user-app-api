@@ -10,10 +10,10 @@ from userapp.core.schemas.user_group import UserGroupPost, UserGroupPatch
 from userapp.db import session_generator
 from userapp.query_parser import get_filter_query_params
 from userapp.api.routes.security import check_is_admin
-from userapp.api.routes._util import _patch_user_group
+from userapp.api.routes._util import _get_group_user, _patch_user_group
 from userapp.api.webhooks import set_webhook_data
 from userapp.api.util import list_endpoint, get_one_endpoint, create_one_endpoint, update_one_endpoint, list_select_stmt, \
-    get_one_select_stmt, delete_one_endpoint
+    delete_one_endpoint
 from userapp.core.schemas.general import Relationship, GroupUserView as GroupUserViewSchema, UserGroupView as UserGroupViewSchema
 from userapp.core.schemas.groups import GroupGet, GroupPost, GroupPatch
 from userapp.core.schemas.users import UserGet
@@ -67,11 +67,17 @@ async def get_group_users(group_id: int, response: Response, page: int = 0, page
     return await list_select_stmt(session, select_stmt, GroupUserView, response, filter_query_params, page, page_size)
 
 @router.post("/{group_id}/users", status_code=201)
-async def add_user_to_group(group_id: int, user: UserGroupPost, session=Depends(session_generator)) -> dict:
+async def add_user_to_group(request: Request, group_id: int, user: UserGroupPost, session=Depends(session_generator)) -> dict:
     """Add user to a group"""
 
     user_group = UserGroup(group_id=group_id, **user.model_dump(exclude_unset=True))
     session.add(user_group)
+    await session.flush()
+
+    # The response is only a message, so record the new membership for webhooks
+    group_user = await _get_group_user(session, group_id, user.user_id)
+    set_webhook_data(request, GroupUserViewSchema, group_user)
+
     return {"message": "Users added to group successfully"}
 
 
@@ -79,8 +85,7 @@ async def add_user_to_group(group_id: int, user: UserGroupPost, session=Depends(
 async def remove_user_from_group(request: Request, group_id: int, user_id: int, session=Depends(session_generator)) -> None:
     """Remove user from a group"""
 
-    select_stmt = select(GroupUserView).where(GroupUserView.group_id == group_id, GroupUserView.user_id == user_id)
-    group_user = await get_one_select_stmt(session, select_stmt, detail="User not found in group")
+    group_user = await _get_group_user(session, group_id, user_id)
     set_webhook_data(request, GroupUserViewSchema, group_user)
 
     result = await session.execute(
