@@ -100,7 +100,8 @@ async def send_webhook(url: str, encrypted_token: Optional[str], body: bytes) ->
             headers["X-Hub-Signature-256"] = sign_body(decrypt_token(encrypted_token), body)
 
         async with httpx.AsyncClient(timeout=10.0) as client:
-            await client.post(url, content=body, headers=headers)
+            response = await client.post(url, content=body, headers=headers)
+            response.raise_for_status()
     except Exception:
         logger.warning(f"Webhook delivery to {url} failed", exc_info=True)
 

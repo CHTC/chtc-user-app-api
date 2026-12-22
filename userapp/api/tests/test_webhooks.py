@@ -1,8 +1,11 @@
+import asyncio
 import hashlib
 import hmac
 import json
 import random
+from functools import partial
 
+import httpx
 import pytest
 from httpx import Client
 
@@ -124,6 +127,36 @@ class TestWebhookRoutes:
         r = existing_admin_client.get(f"/webhooks/{webhook['id']}")
         assert r.status_code == 200
         assert r.json()["url"] == webhook["url"]
+
+
+class TestSendWebhook:
+
+    @staticmethod
+    def _send(monkeypatch, status_code: int, encrypted_token: str = None) -> list:
+        """Send a webhook to a receiver that answers with status_code, returning the requests it got"""
+
+        received = []
+
+        def _receive(request):
+            received.append(request)
+            return httpx.Response(status_code)
+
+        client = partial(httpx.AsyncClient, transport=httpx.MockTransport(_receive))
+        monkeypatch.setattr(webhooks.httpx, "AsyncClient", client)
+        asyncio.run(webhooks.send_webhook(TEST_URL, encrypted_token, b"{}"))
+        return received
+
+    def test_signed_when_token_is_set(self, monkeypatch, encryption_key):
+        received = self._send(monkeypatch, 200, webhooks.encrypt_token("receiver-secret"))
+        assert received[0].headers["X-Hub-Signature-256"] == webhooks.sign_body("receiver-secret", b"{}")
+
+    def test_unsigned_without_token(self, monkeypatch):
+        received = self._send(monkeypatch, 200)
+        assert "X-Hub-Signature-256" not in received[0].headers
+
+    def test_error_response_is_logged(self, monkeypatch, caplog):
+        self._send(monkeypatch, 500)
+        assert f"Webhook delivery to {TEST_URL} failed" in caplog.text
 
 
 class TestWebhookDelivery:
