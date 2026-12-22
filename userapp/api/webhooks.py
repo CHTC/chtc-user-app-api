@@ -122,12 +122,12 @@ async def attach_webhooks(request: Request, response: Response) -> Response:
 
     try:
         async with get_async_session(request)() as session:
-            webhooks = (await session.scalars(
+            webhooks = (await session.execute(
                 select(Webhook).where(
                     Webhook.method == HttpRequestMethodEnum(request.method),
                     Webhook.route == path
                 )
-            )).all()
+            )).scalars().all()
     except Exception:
         # The request's changes are already committed, so don't turn this into an error response
         logger.warning(f"Could not look up webhooks for {request.method} {path}", exc_info=True)
