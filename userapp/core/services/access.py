@@ -5,9 +5,9 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from userapp.core.models.tables import Group, GroupMember, Project, SubmitNode
+from userapp.core.models.tables import Group, GroupMember, Project, SubmitNode, with_member_count
 from userapp.core.services.membership import ancestor_group_ids, member_group_paths, member_of_paths, \
-    add_member, create_group, get_live_group, lock_membership, set_owner_group
+    add_member, add_users, create_group, get_live_group, lock_membership, set_owner_group
 
 
 async def group_access(session: AsyncSession, group_id: int) -> dict:
@@ -57,12 +57,11 @@ async def _with_path_names(session: AsyncSession, entries: list[dict]) -> list[d
     return entries
 
 
-async def _live_groups(session: AsyncSession, ids) -> dict[int, Group]:
+async def _live_groups(session: AsyncSession, ids, member_count: bool = False) -> dict[int, Group]:
     if not ids:
         return {}
-    rows = (await session.execute(
-        select(Group).where(Group.id.in_(ids), Group.deleted_at.is_(None)).order_by(Group.display_name, Group.id)
-    )).scalars()
+    stmt = select(Group).where(Group.id.in_(ids), Group.deleted_at.is_(None)).order_by(Group.display_name, Group.id)
+    rows = (await session.execute(with_member_count(stmt) if member_count else stmt)).scalars()
     return {group.id: group for group in rows}
 
 
@@ -78,7 +77,7 @@ async def project_sub_groups(session: AsyncSession, project: Project) -> list[di
         kept = [path for path in group_paths if path[1] != project.pi_group_id]
         if kept:
             paths[gid] = kept
-    groups = await _live_groups(session, paths.keys())
+    groups = await _live_groups(session, paths.keys(), member_count=True)
     return await _with_path_names(session, [{"group": group, "paths": paths[gid]} for gid, group in groups.items()])
 
 
@@ -97,13 +96,13 @@ async def project_collaborations(session: AsyncSession, project: Project) -> lis
     managers_id = await project_managers_group_id(session, project)
     if managers_id is None:
         return []
-    owned = (await session.execute(
+    owned = (await session.execute(with_member_count(
         select(Group).where(
             Group.owner_group_id == managers_id,
             Group.id != project.project_group_id,
             Group.deleted_at.is_(None),
         ).order_by(Group.display_name, Group.id)
-    )).scalars().all()
+    ))).scalars().all()
     in_project = set(await member_group_paths(session, project.project_group_id))
     return [group for group in owned if group.id not in in_project]
 
@@ -135,8 +134,7 @@ async def create_project_group(
     )
     if role == "sub_group":
         await add_member(session, group_id=project.project_group_id, actor_id=actor_id, member_group_id=group.id)
-    for user_id in dict.fromkeys(user_ids):
-        await add_member(session, group_id=group.id, actor_id=actor_id, user_id=user_id)
+    await add_users(session, group_id=group.id, user_ids=user_ids, actor_id=actor_id)
     for member_group_id in dict.fromkeys(group_ids):
         await add_member(session, group_id=group.id, actor_id=actor_id, member_group_id=member_group_id)
 

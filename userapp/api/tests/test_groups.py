@@ -414,3 +414,79 @@ class TestUnixGidAllocation:
 
     def test_unknown_group(self, existing_admin_client):
         assert existing_admin_client.post("/groups/999999999/unix_gid").status_code == 404
+
+
+class TestCompareGroups:
+
+    @pytest.fixture
+    def sets(self, group_factory, group_member, plain_user_factory):
+        """left holds u1 and u2 directly; right holds u2 and u3 through its member group inner"""
+
+        u1, u2, u3 = (plain_user_factory(i) for i in range(3))
+        left, right, inner = group_factory(), group_factory(), group_factory()
+        group_member(left['id'], user_id=u1['id'])
+        group_member(left['id'], user_id=u2['id'])
+        group_member(inner['id'], user_id=u2['id'])
+        group_member(inner['id'], user_id=u3['id'])
+        group_member(right['id'], member_group_id=inner['id'])
+        return {"u1": u1, "u2": u2, "u3": u3, "left": left, "right": right}
+
+    @staticmethod
+    def _ids(result: dict) -> dict:
+        return {side: [user['id'] for user in users] for side, users in result.items()}
+
+    def test_splits_effective_members_of_two_groups(self, existing_admin_client, sets):
+        response = existing_admin_client.post("/groups/compare", json={
+            "left": {"group_ids": [sets["left"]['id']]},
+            "right": {"group_ids": [sets["right"]['id']]},
+        })
+        assert response.status_code == 200, response.text
+        assert self._ids(response.json()) == {
+            "only_left": [sets["u1"]['id']],
+            "both": [sets["u2"]['id']],
+            "only_right": [sets["u3"]['id']],
+        }
+        assert set(response.json()["both"][0]) == {"id", "name", "netid", "email1"}
+
+    def test_a_set_can_be_users_not_yet_in_a_group(self, existing_admin_client, sets):
+        response = existing_admin_client.post("/groups/compare", json={
+            "left": {"user_ids": [sets["u1"]['id'], sets["u3"]['id'], sets["u3"]['id']]},
+            "right": {"group_ids": [sets["right"]['id']]},
+        })
+        assert response.status_code == 200, response.text
+        assert self._ids(response.json()) == {
+            "only_left": [sets["u1"]['id']],
+            "both": [sets["u3"]['id']],
+            "only_right": [sets["u2"]['id']],
+        }
+
+    def test_empty_sets_compare_to_nothing(self, existing_admin_client):
+        response = existing_admin_client.post("/groups/compare", json={"left": {}, "right": {}})
+        assert response.status_code == 200, response.text
+        assert response.json() == {"only_left": [], "both": [], "only_right": []}
+
+    def test_unknown_or_deleted_ids_are_404(self, existing_admin_client, group_factory, sets):
+        deleted = group_factory()
+        assert existing_admin_client.delete(f"/groups/{deleted['id']}").status_code == 204
+        for left in ({"group_ids": [deleted['id']]}, {"group_ids": [2_000_000_000]}, {"user_ids": [2_000_000_000]}):
+            response = existing_admin_client.post("/groups/compare", json={"left": left, "right": {}})
+            assert response.status_code == 404, (left, response.text)
+
+    def test_direct_counts_only_users_added_to_the_groups(self, existing_admin_client, sets, group_member):
+        group_member(sets["right"]['id'], user_id=sets["u3"]['id'])
+        response = existing_admin_client.post("/groups/compare", json={
+            "left": {"group_ids": [sets["left"]['id']]},
+            "right": {"group_ids": [sets["right"]['id']], "direct": True},
+        })
+        assert response.status_code == 200, response.text
+        # u2 reaches right only through its member group, so directly right holds u3 alone
+        ids = self._ids(response.json())
+        assert set(ids["only_left"]) == {sets["u1"]['id'], sets["u2"]['id']}
+        assert ids["both"] == []
+        assert ids["only_right"] == [sets["u3"]['id']]
+
+    def test_callers_who_administer_neither_group_cannot_compare(self, nonadmin_client, sets):
+        response = nonadmin_client.post("/groups/compare", json={
+            "left": {"group_ids": [sets["left"]['id']]}, "right": {"group_ids": [sets["right"]['id']]},
+        })
+        assert response.status_code == 403

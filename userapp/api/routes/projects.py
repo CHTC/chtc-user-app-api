@@ -6,7 +6,7 @@ from userapp.core.schemas.user_note import UserNoteTableSchema
 from userapp.db import session_generator
 from userapp.query_parser import get_filter_query_params
 from userapp.api.routes.security import check_is_admin, check_can_edit_project, \
-    check_can_administer_project_members, get_user_from_cookie, is_admin
+    check_can_administer_project_members, get_user_from_cookie, is_admin, _get_project_or_404
 from userapp.api.util import list_endpoint, get_one_endpoint, create_one_endpoint, update_one_endpoint, \
     delete_one_endpoint, list_select_stmt
 from userapp.core.schemas.projects import ProjectGet, ProjectGetFull, ProjectPost, ProjectPatch
@@ -55,13 +55,6 @@ router = APIRouter(
 def _actor_id(user_token) -> int | None:
     # API tokens and ALLOW_ADMIN_ACCESS have no user behind them, so those act as the system
     return user_token.user_id if user_token else None
-
-
-async def _get_project_or_404(session, project_id: int) -> ProjectTable:
-    project = await session.get(ProjectTable, project_id)
-    if project is None:
-        raise HTTPException(status_code=404, detail="Project not found")
-    return project
 
 
 async def check_can_view_project(project_id: int, session=Depends(session_generator), is_admin=Depends(is_admin), user_token=Depends(get_user_from_cookie)) -> None:
@@ -134,6 +127,14 @@ async def get_project(project_id: int, session=Depends(session_generator)) -> Pr
 async def create_project(project: ProjectPost, session=Depends(session_generator), user_token=Depends(get_user_from_cookie)) -> ProjectGetFull:
     actor_id = _actor_id(user_token)
 
+    # A PI group can be built around a project group only by reshaping that group's ownership, so
+    # a project group comes with its PI group
+    if project.project_group_id is not None and project.pi_group_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="A project group needs a PI group: give both, a PI group alone, or neither",
+        )
+
     # Groups handed in must exist before anything is created
     for group_id in (project.pi_group_id, project.project_group_id):
         if group_id is not None:
@@ -148,16 +149,10 @@ async def create_project(project: ProjectPost, session=Depends(session_generator
     if pi_group_id is None and project_group_id is None:
         await membership.create_project_groups(session, actor_id=actor_id, project=created)
     else:
-        # Only the group that is missing is created, around the one staff supplied, labelled as
+        # A PI group alone: the managers and project groups are created around it, labelled as
         # create_project_groups labels them
         created_for = {"entity": "project", "entity_id": created.id}
-        if pi_group_id is None:
-            pi_group = await membership.create_group(
-                session, actor_id=actor_id, display_name=f"{created.name} PIs",
-                created_for={**created_for, "role": "pi"},
-            )
-            created.pi_group_id = pi_group.id
-        elif project_group_id is None:
+        if project_group_id is None:
             managers = await membership.create_group(
                 session, actor_id=actor_id, display_name=f"{created.name} Managers",
                 owner_group_id=pi_group_id, created_for={**created_for, "role": "managers"},
@@ -171,8 +166,7 @@ async def create_project(project: ProjectPost, session=Depends(session_generator
             created.project_group_id = project_group.id
         await session.flush()
 
-    for pi_id in dict.fromkeys(project.pi_ids or []):
-        await membership.add_member(session, group_id=created.pi_group_id, actor_id=actor_id, user_id=pi_id)
+    await membership.add_users(session, group_id=created.pi_group_id, user_ids=project.pi_ids or [], actor_id=actor_id)
 
     return await get_one_endpoint(session, ProjectTable, created.id, load_options=project_load_options)
 
@@ -320,12 +314,12 @@ async def get_project_groups(project_id: int, response: Response, page: int = 0,
 async def add_group_to_project(project_id: int, member: ProjectGroupMemberPost, session=Depends(session_generator), user_token=Depends(get_user_from_cookie)) -> GroupMemberGet:
     """Staff only: add a group to the project's project group; its effective members gain the project's access"""
 
-    return await membership.add_member(
+    return await membership.load_member(session, await membership.add_member(
         session,
         group_id=await _group_id_of(session, project_id, "project_group_id", "project group"),
         actor_id=_actor_id(user_token),
         member_group_id=member.group_id,
-    )
+    ))
 
 
 @router.delete("/{project_id}/groups/{member_id}", status_code=204, dependencies=staff_only)
@@ -349,12 +343,12 @@ async def get_project_pi_groups(project_id: int, response: Response, page: int =
 async def add_pi_group_to_project(project_id: int, member: ProjectGroupMemberPost, session=Depends(session_generator), user_token=Depends(get_user_from_cookie)) -> GroupMemberGet:
     """Add a group to the project's pi group; its effective members become PIs"""
 
-    return await membership.add_member(
+    return await membership.load_member(session, await membership.add_member(
         session,
         group_id=await _group_id_of(session, project_id, "pi_group_id", "pi group"),
         actor_id=_actor_id(user_token),
         member_group_id=member.group_id,
-    )
+    ))
 
 
 @router.delete("/{project_id}/pi_groups/{member_id}", status_code=204, dependencies=staff_only)

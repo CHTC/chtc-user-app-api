@@ -105,6 +105,9 @@ class GroupGet(BaseModel):
     owner_group_id: Optional[int] = Field(default=None)
     # The owner group's display_name, so a list of groups can name each owner without a lookup
     owner_group_name: Optional[str] = Field(default=None)
+    # Distinct users in the group, directly or through groups in it; only the group list, a single
+    # group and a project's sub-groups and collaborations include it
+    member_count: Optional[int] = Field(default=None)
     description: Optional[str] = Field(default=None)
     managed_by: EntityManagerEnum
     deleted_at: Optional[datetime] = Field(default=None)
@@ -157,6 +160,30 @@ class GroupPathsGet(BaseModel):
     group: GroupGet
     paths: list[list[int]]
     path_names: list[list[str]]
+
+
+class UserSetPost(BaseModel):
+    """A set of users: the members of group_ids together with user_ids. A group's members are its
+    effective members, or with direct only the users added to the group itself."""
+
+    group_ids: list[int] = Field(default_factory=list, max_length=100)
+    user_ids: list[int] = Field(default_factory=list, max_length=5000)
+    direct: bool = False
+
+
+class GroupComparePost(BaseModel):
+    """Body of POST /groups/compare"""
+
+    left: UserSetPost
+    right: UserSetPost
+
+
+class GroupCompareGet(BaseModel):
+    """The users of two sets split three ways, each list ordered by name then id"""
+
+    only_left: list["UserLookupGet"]
+    both: list["UserLookupGet"]
+    only_right: list["UserLookupGet"]
 
 
 class GroupUserRemovalGet(BaseModel):

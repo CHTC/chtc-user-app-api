@@ -255,16 +255,14 @@ class TestProjectCreation:
         finally:
             existing_admin_client.delete(f"/projects/{second['id']}")
 
-    def test_only_the_missing_pi_group_is_created(self, existing_admin_client, project):
-        response = existing_admin_client.post("/projects", json={**project_data_f(), "project_group_id": project['project_group_id']})
-        assert response.status_code == 201, response.text
-        second = response.json()
-        try:
-            assert second['project_group_id'] == project['project_group_id']
-            assert second['pi_group_id'] not in (None, project['pi_group_id'])
-            assert existing_admin_client.get(f"/groups/{second['pi_group_id']}").json()['owner_group_id'] is None
-        finally:
-            existing_admin_client.delete(f"/projects/{second['id']}")
+    def test_project_group_without_a_pi_group_is_refused(self, existing_admin_client, project):
+        """A PI group generated beside an existing project group would be tied to nothing"""
+
+        data = {**project_data_f(), "project_group_id": project['project_group_id']}
+        response = existing_admin_client.post("/projects", json=data)
+        assert response.status_code == 400, response.text
+        names = [p['name'] for p in existing_admin_client.get("/projects", params={"name": f"eq.{data['name']}"}).json()]
+        assert names == [], "No project is created"
 
     def test_project_groups_are_labelled_with_the_project_name(self, existing_admin_client, groups_of):
         """The generated groups are not unix groups; any project name labels them, unchanged"""
@@ -284,12 +282,13 @@ class TestProjectCreation:
             for p in created:
                 existing_admin_client.delete(f"/projects/{p['id']}")
 
-    def test_supplied_group_must_exist_and_not_be_deleted(self, existing_admin_client, group_factory):
+    def test_supplied_group_must_exist_and_not_be_deleted(self, existing_admin_client, project, group_factory):
         assert existing_admin_client.post("/projects", json={**project_data_f(), "pi_group_id": 999999999}).status_code == 404
 
         gone = group_factory()
         existing_admin_client.delete(f"/groups/{gone['id']}")
-        assert existing_admin_client.post("/projects", json={**project_data_f(), "project_group_id": gone['id']}).status_code == 404
+        data = {**project_data_f(), "pi_group_id": project['pi_group_id'], "project_group_id": gone['id']}
+        assert existing_admin_client.post("/projects", json=data).status_code == 404
 
     def test_requires_staff(self, nonadmin_client):
         assert nonadmin_client.post("/projects", json=project_data_f()).status_code == 403
@@ -706,12 +705,34 @@ class TestProjectGroupClasses:
         ids = {group['id'] for group in existing_admin_client.get(f"/projects/{pid}/collaborations").json()}
         assert ids == {layout["collab"]['id']}, "A sub-group the managers own is not a collaboration"
 
+    def test_sub_groups_and_collaborations_carry_member_counts(self, existing_admin_client, layout, plain_user_factory, group_member):
+        pid, sub, deep = layout["project"]['id'], layout["sub"], layout["deep"]
+        group_member(sub['id'], user_id=plain_user_factory(3)['id'])
+        group_member(deep['id'], user_id=plain_user_factory(4)['id'])
+
+        rows = {row['group']['id']: row['group'] for row in existing_admin_client.get(f"/projects/{pid}/sub_groups").json()}
+        assert (rows[sub['id']]['member_count'], rows[deep['id']]['member_count']) == (2, 1)
+        collaborations = existing_admin_client.get(f"/projects/{pid}/collaborations").json()
+        assert [g['member_count'] for g in collaborations] == [0]
+
     def test_access_groups_are_unix_groups_containing_any_of_them(self, existing_admin_client, layout):
         pid = layout["project"]['id']
 
         rows = {row['group']['id']: row for row in existing_admin_client.get(f"/projects/{pid}/access_groups").json()}
         assert set(rows) == {layout["collab_access"]['id'], layout["project_access"]['id']}
         assert rows[layout["collab_access"]['id']]['paths'] == [[layout["collab_access"]['id'], layout["collab"]['id']]]
+
+    def test_project_administrators_compare_the_project_groups(self, layout, group_factory):
+        sub, pg, clients = layout["sub"], layout["project_group"], layout["clients"]
+        body = {"left": {"group_ids": [sub['id']]}, "right": {"group_ids": [pg['id']], "direct": True}}
+        for role in ("pi", "manager"):
+            assert clients[role].post("/groups/compare", json=body).status_code == 200, role
+        assert clients["outsider"].post("/groups/compare", json=body).status_code == 403
+
+        # Every group named must be one the caller administers
+        unrelated = group_factory()
+        body["right"]["group_ids"].append(unrelated['id'])
+        assert clients["manager"].post("/groups/compare", json=body).status_code == 403
 
     def test_pis_and_managers_see_all_but_access(self, layout):
         pid, clients = layout["project"]['id'], layout["clients"]

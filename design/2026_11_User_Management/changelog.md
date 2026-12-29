@@ -35,7 +35,7 @@
 - `/unix_groups` skips members without a username ([details](#unix-group-member-rules)) [api, unix-groups, clarification, autonomous]
 - Submit node changes are logged with the node's group in `group_id`, only fields whose value changed, and `PUT` answers an unknown id with 404 ([details](#submit-node-audit)) [audit, submit-nodes, clarification, autonomous]
 - The query parser now parses ISO 8601 timestamps and a malformed filter is a 400 instead of a 500, on every list route ([details](#query-parser-timestamps-and-400-on-bad-filters)) [api, query-parser, error-handling, addition, autonomous]
-- `POST /projects` with only one of `pi_group_id` / `project_group_id` creates just the missing side; a missing project group also gets a managers group, a missing pi group is created alone ([details](#post-projects-with-one-group-supplied)) [projects, groups, clarification, autonomous]
+- `POST /projects` with only `pi_group_id` creates the managers and project groups around it; with only `project_group_id` it is refused with 400 ([details](#post-projects-with-one-group-supplied)) [projects, groups, deviation, hil]
 - Project viewing (`GET /projects/{id}`, `/users`, `/pis`) is allowed to staff, pi-group effective members and project-group administrators through a dependency local to `projects.py` ([details](#project-view-rule)) [permissions, projects, addition, autonomous]
 - A PUT on a project by a non-staff PI that names `pi_group_id`, `project_group_id`, `accounting_group`, `staff1`, `staff2` or `ticket` is refused even when the value is unchanged ([details](#pi-put-field-restriction)) [permissions, projects, clarification, hil]
 - `DELETE /projects/{id}/users/{uid}` and `/pis/{uid}` answer 404 and name the groups through which a non-direct member still has access ([details](#removal-404-names-the-access-path)) [api, projects, clarification, autonomous]
@@ -93,6 +93,17 @@
 - A `unix_name` must now start with a letter or underscore, so an empty name or a leading digit or hyphen is refused with 422 ([details](#unix-names-must-start-with-a-letter-or-underscore)) [api, groups, validation, deviation, hil]
 - Staff can still adopt a group that sits inside the project's PI or managers group, which would let managers grow those groups; accepted as unlikely ([details](#adopting-a-group-inside-the-pi-or-managers-group-is-allowed)) [api, projects, permissions, design-issue, hil]
 - On the Members pages the bulk "New group" dialog closes after a group is created, and "Remove from X" in a user's remove menu acts without a confirmation; both accepted as they are ([details](#members-page-dialog-behaviours-accepted-as-is)) [ui, membership, clarification, hil]
+- `POST /groups/compare` splits the users of two sets into only-left, both and only-right, so staff can see who adding a group brings into a project ([details](#compare-groups-endpoint)) [api, groups, membership, addition, hil]
+- A compare set is any mix of `group_ids` (effective members, or with `direct` only users added to the groups themselves) and `user_ids`; staff and callers who administer every group named may compare; 404 for an unknown or deleted group or unknown user; users come back as id, name, netid and email1 ([details](#compare-groups-request-and-permission-details)) [api, groups, permissions, clarification, autonomous]
+- The add sub-group / collaboration dialog compares the group, or the users picked for a new one, with the project's members: a sub-group lists who would newly become a member, a collaboration warns when everyone is already a member ([details](#add-project-group-dialog-checks-project-membership)) [ui, projects, groups, membership, addition, hil]
+- Those notices are inline alerts that never block adding the group, and a collaboration that brings some outsiders gets an info line with the counts ([details](#project-membership-notices-do-not-block)) [ui, projects, membership, clarification, autonomous]
+- The project Access page puts a warning icon beside a sub-group with users who are not direct project members, and beside a collaboration whose users are all project members; hovering shows who, clicking opens a dialog to fix it ([details](#access-page-warns-about-sub-groups-and-collaborations)) [ui, projects, groups, membership, addition, hil]
+- "Not directly in the project group" is read literally, so PIs, who are in the project through the PI group, are flagged in a sub-group too; the fixes are built from existing membership routes and limited by who may use them ([details](#access-page-warning-rules-and-fix-limits)) [ui, projects, membership, permissions, clarification, autonomous]
+- Every group the API returns carries `member_count`, its distinct effective members, shown as a Members column on the Groups list and the Access page's Sub-Groups and Collaborations tables ([details](#groups-carry-a-member-count)) [api, ui, membership, addition, hil]
+- Bulk membership changes (managed sync, project PIs and sub-group members at creation, group deletion) run as a fixed number of statements instead of a dozen or more per user ([details](#set-based-bulk-membership-changes)) [api, membership, performance, addition, hil]
+- Hot read paths stop loading relationships they discard, and the compare request and user lookup are capped ([details](#lighter-loads-on-hot-paths)) [api, performance, permissions, addition, hil]
+- `audit_log` gains partial indexes on `member_group_id` and `caused_by`, which a group's history filters on ([details](#audit-log-indexes-for-group-history)) [api, audit, performance, addition, hil]
+- The proposed `EXISTS` rewrite of `joined_projects`, `pi_projects` and `user_submit_nodes` was measured and not shipped ([details](#membership-view-rewrite-not-shipped)) [api, performance, views, omission, autonomous]
 
 # Detailed
 
@@ -611,15 +622,15 @@ The `DISTINCT (group_id, user_id)` projection is the flat effective set. A GIN i
 
 **Design says:** The contract: "if one is given, validate it exists and is not deleted and create only the missing one (record this as a delta)". The design's Project section describes the three-group structure only for the default case.
 
-**What was done:** Both ids absent calls `create_project_groups`. With only `pi_group_id`: the managers group (owner = the given pi group, pi group a member) and the project group (owner = managers, pi group a member) are created and labelled as `create_project_groups` labels them. With only `project_group_id`: only a pi group (no owner) is created and nothing about the supplied project group is changed. Both ids present: nothing is created. Created groups get `group_created` audit entries with `created_for` set to the project and the role.
+**What was done:** Both ids absent calls `create_project_groups`. With only `pi_group_id`: the managers group (owner = the given pi group, pi group a member) and the project group (owner = managers, pi group a member) are created and labelled as `create_project_groups` labels them. With only `project_group_id`: 400, "A project group needs a PI group: give both, a PI group alone, or neither", checked before anything is written (`create_project` in `userapp/api/routes/projects.py`; `test_project_group_without_a_pi_group_is_refused`). Both ids present: nothing is created. Created groups get `group_created` audit entries with `created_for` set to the project and the role.
 
-**Decided by:** Autonomous (Claude). The user was not asked.
+**Decided by:** The PI-group-only case: Autonomous (Claude). The project-group-only case: HIL (user), 2026-12-14. It first created a lone PI group (no owner, not a member of anything); after Claude explained that this leaves PIs unable to manage members and possibly no managers group at all, and offered to wire the groups or refuse, the user chose: "refuse with a 400 and require either both groups or a PI group alone."
 
-**Why:** A project group without a managers group would have no delegation tier, so a missing project group brings the managers group with it. A supplied project group is staff's choice, so its owner and members are not edited.
+**Why:** A project group without a managers group would have no delegation tier, so a missing project group brings the managers group with it. A PI group can only be fitted to an existing project group by changing that group's owner and members, which is staff's call, so the API asks for both instead.
 
-**Impact:** A project created around an existing project group has a pi group that is not a member of it; staff add that membership if they want PIs to receive project access.
+**Impact:** Deviates from the design's "create only the missing one" for the project-group-only case. The UI's create form helper text ("Leave blank to generate the PI, managers and project groups") should say a project group needs a PI group.
 
-**Tags:** [projects, groups, clarification, autonomous]
+**Tags:** [projects, groups, deviation, hil]
 
 ## Project view rule
 
@@ -1450,3 +1461,192 @@ The paths responses are `GroupPathsGet` (`group`, `paths`, `path_names`). The pr
 **Impact:** UI only.
 
 **Tags:** [ui, membership, clarification, hil]
+
+## Compare groups endpoint
+
+**Design says:** Nothing. The design has no comparison of groups; the closest is the members view's "how does each user have access" column.
+
+**What was done:** `POST /groups/compare` with body `{"left": {...}, "right": {...}}` returns `{"only_left": [...], "both": [...], "only_right": [...]}`, each a list of users ordered by name then id (`compare_groups` in `userapp/api/routes/groups.py`, `compare_user_sets` and `users_of_set` in `userapp/core/services/membership.py`, schemas `UserSetPost`, `GroupComparePost`, `GroupCompareGet`; tests in `TestCompareGroups`, `userapp/api/tests/test_groups.py`).
+
+**Decided by:** HIL (user), 2026-12-17: "update the API to add a compare groups feature so I can see who I am adding when I add a sub-group to a project".
+
+**Why:** Adding a sub-group makes all of its effective members project members, and a collaboration is meant for people outside the project; staff need to see both before they commit.
+
+**Impact:** Additive. The UI's add sub-group / collaboration dialog calls it with the project group on the right.
+
+**Tags:** [api, groups, membership, addition, hil]
+
+## Compare groups request and permission details
+
+**Design says:** Nothing (see [Compare groups endpoint](#compare-groups-endpoint)).
+
+**What was done:** Each side is a `UserSetPost`: the members of its `group_ids` together with its `user_ids`. A group's members are its effective members (`group_effective_members`), or with `"direct": true` only the users added to the group itself (`group_members`); repeated ids count once and an empty side is the empty set. A group that does not exist or is deleted, or a user that does not exist, is a 404 naming the first such id. Staff may compare anything; anyone else must administer every group either side names, or, naming users only, administer some group (`check_can_compare` in `userapp/api/routes/groups.py`). Users come back as `UserLookupGet` (id, name, netid, email1). It is a POST because each side carries two id lists.
+
+**Decided by:** Autonomous (Claude). The user was not asked about the request shape, the permission or the fields returned. The route was first staff only; it was widened, and `direct` added, without asking, for the Access page warnings the user asked for on 2026-12-17 (see [Access page warns about sub-groups and collaborations](#access-page-warns-about-sub-groups-and-collaborations)).
+
+**Why:** A set of users lets the dialog's "New group" tab compare the picked users before the group exists, and a set of groups covers the "Existing group" tab. `direct` answers "who is not directly in the project group" in one call. A group's administrators can already list its effective members, so comparing groups they administer shows them nothing new; the PIs and managers who see the Access page administer the project group and the managers' groups.
+
+**Alternatives considered:** `GET /groups/{id}/compare/{other_id}` for two existing groups; it cannot describe a group still being created.
+
+**Impact:** A group owner can compare groups they administer; staff can compare any. Tests: `TestCompareGroups` in `test_groups.py` and `test_project_administrators_compare_the_project_groups` in `test_projects.py`.
+
+**Tags:** [api, groups, permissions, clarification, autonomous]
+
+## Add project group dialog checks project membership
+
+**Design says:** Nothing.
+
+**What was done:** `CreateProjectGroupDialog` (UI repo, `src/components/CreateProjectGroupDialog/`) renders `ProjectMembershipCheck`, which calls `POST /groups/compare` with the candidate on the left (the picked existing group's id, or the users picked on the "New group" tab) and the project group on the right, and updates as the pick changes. Sub-group: a warning naming the users who are not project members yet (first 12, then "and N more"), or an info line when everyone already is. Collaboration: a warning when every user is already a project member, saying it may be meant as a sub-group. Nothing is shown for a group or pick with no users beyond a one-line note.
+
+**Decided by:** HIL (user), 2026-12-17: "if you are adding a sub-group with someone not already in the project you notify the user and vice versa if you are adding a collaboration where everyone is in the project."
+
+**Why:** A sub-group silently grants project access to all its effective members; a collaboration made only of project members adds nothing a sub-group would not.
+
+**Impact:** UI only, on the project Access page's dialogs and the Members page's bulk "New group" dialog, which share the component. Staff only, as the dialog is.
+
+**Tags:** [ui, projects, groups, membership, addition, hil]
+
+## Project membership notices do not block
+
+**Design says:** Nothing.
+
+**What was done:** The notices are `Alert`s inside the dialog; the add button stays enabled and needs no confirmation. A collaboration where some users are outside the project shows an info line ("N users of M are outside the project and will not become project members. K are already project members."). A failed comparison shows a one-line error and does not stop the add.
+
+**Decided by:** Autonomous (Claude). The user asked to be notified and was not asked whether the notice should block.
+
+**Why:** Both situations can be intended (a sub-group created to bring new people in; a collaboration made in advance of outsiders joining), so the dialog informs rather than gates.
+
+**Alternatives considered:** A confirmation step or checkbox before adding; heavier than "notify" asked for.
+
+**Impact:** Staff can still add either kind of group in one click; make the warnings blocking if mistakes keep happening.
+
+**Tags:** [ui, projects, membership, clarification, autonomous]
+
+## Access page warns about sub-groups and collaborations
+
+**Design says:** Nothing.
+
+**What was done:** In the UI repo, `ProjectGroupWarning` (`src/components/ProjectGroupsPanel/ProjectGroupWarning.tsx`) sits beside each name in the Sub-Groups and Collaborations tables (`ProjectGroupsPanel.tsx`). A sub-group is compared (`POST /groups/compare`) with the project group's direct users (`direct: true`) and warns when any of its users is not one of them. A collaboration is compared with the project group's effective members and warns when it has users and all of them are project members. Hovering the icon shows a summary and the first six names. Clicking opens a dialog that explains the problem and offers fixes:
+- Sub-group: a checklist of the flagged users (all selected) with "Add N users to the project", which adds each as a direct member of the project group (`POST /groups/{project_group_id}/members`); and "Convert to a collaboration", which removes the sub-group from the project group (`DELETE /groups/{project_group_id}/members/groups/{id}`), leaving it owned by the managers.
+- Collaboration: the users, and "Make it a sub-group", which adds it to the project group (`POST /groups/{project_group_id}/members` with `group_id`).
+
+**Decided by:** HIL (user), 2026-12-17: add a warning symbol on the Access page; for sub-groups "if there is a member of this group that is not directly in the project group", for collaborations "if all the members are in the project"; an on-hover info box; a click that presents "a longform with the ability to fix this by either adding those people to your project or converting to a collaboration", and for a warned collaboration "the ability to make it a sub-group".
+
+**Why:** Access through a sub-group is easy to lose by accident (removing the sub-group, or the user from it), and a collaboration made only of project members is likely a sub-group by mistake.
+
+**Impact:** One compare request per sub-group and collaboration row each time the page loads. Uses the widened compare permission (see [Compare groups request and permission details](#compare-groups-request-and-permission-details)).
+
+**Tags:** [ui, projects, groups, membership, addition, hil]
+
+## Access page warning rules and fix limits
+
+**Design says:** Nothing.
+
+**What was done:**
+- "Directly in the project group" means a direct user member of the project group. Users who reach the project through the PI group or another sub-group count as not direct, so a sub-group containing a PI is flagged.
+- The warning is computed for viewers who may compare: staff, and for a sub-group or collaboration owned by the managers group, the PIs and managers. Others see no icon.
+- "Add to the project" is open to everyone who sees the dialog (they administer the project group). "Convert to a collaboration" and "Make it a sub-group" add or remove a member group, which only staff may do; others see why instead of a button.
+- Convert is offered only for a sub-group that is a direct member of the project group and owned by the managers group: a nested sub-group would have to leave its parent group, and one with another owner would drop out of the project entirely; the dialog says which.
+- Fixes run with no further confirmation; the dialog closes after one succeeds and the tables, members and comparisons refresh.
+
+**Decided by:** Autonomous (Claude). The user was not asked about these points.
+
+**Why:** The literal rule matches what the user wrote and is simple to explain; the limits follow the existing member-group permission rule (owners add users, only staff add or remove member groups).
+
+**Alternatives considered:** Counting any project access outside this sub-group (PI group, other sub-groups) as fine, which would only flag users whose access depends on this sub-group alone; it would need a path-aware comparison.
+
+**Impact:** PIs inside a sub-group raise the warning; if that is noise, switch the rule to the alternative. Staff should confirm that converting needs no extra confirmation, since it can remove project access.
+
+**Tags:** [ui, projects, membership, permissions, clarification, autonomous]
+
+## Groups carry a member count
+
+**Design says:** Silent on showing group sizes.
+
+**What was done:** `Group.member_count` is a `query_expression` in `userapp/core/models/tables.py`: a correlated `count(distinct user_id)` over `group_effective_members`, loaded only through `with_member_count` by `GET /groups`, `GET /groups/{id}`, `/projects/{id}/sub_groups` and `/projects/{id}/collaborations`. Everywhere else `GroupGet.member_count` is null. The UI shows it as a Members column on the staff Groups list (not sortable) and on the Access page's Sub-Groups and Collaborations tables. The non-staff "Your groups" table reads a different view and has no count.
+
+**Decided by:** HIL (user). The user asked: "CAn we add number of members to the group table?" Counting effective (not direct) members and putting the count on every group response were Claude's choices.
+
+**Why:** Effective members are the users who actually get the group's access; one field on GroupGet serves every table without a request per row.
+
+**Alternatives considered:** A column property loaded with every group; a performance audit showed it would run inside membership writes under the global lock and make a managed sync quadratic in its size. Direct members only.
+
+**Impact:** The four routes run one indexed subquery per group returned; the count reads every effective-member row (user × path) of the group. The count is not sortable. Tests: `test_groups_count_distinct_effective_members`, `test_sub_groups_and_collaborations_carry_member_counts`.
+
+**Tags:** [api, ui, membership, addition, hil]
+
+## Set-based bulk membership changes
+
+**Design says:** Silent on how bulk membership changes are executed.
+
+**What was done:** `membership.add_users` and `membership.remove_users` change many users' direct membership of one group in a fixed number of statements: one membership insert or delete, one audit insert (`audit.log_many`, one entry per user, recorded as `log()` records it) and one effective-membership statement (`unnest`/`= ANY` over the user ids). The managed sync, project creation with `pi_ids` and project sub-group or collaboration creation with `user_ids` use them. `delete_group` removes the group's memberships and logs them, and the owner changes of the groups it owned, in one statement each. `add_member` no longer reloads the new row; the three routes that return it call `membership.load_member`, which loads the member user without the user's own relationships.
+
+**Decided by:** HIL (user). After a performance audit the user said: "Go forward with the fixes proposed we can hit the other bits at another time."
+
+**Why:** Each user cost about 15–25 round trips under the global membership lock, so a 1,000-user sync blocked every other membership writer for its whole run.
+
+**Impact:** A bulk call that names a user already in the group (add) or not in it (remove) fails as a whole with 409 or 404 and changes nothing. The membership lock is still global; it is now held for a handful of statements per bulk call.
+
+**Tags:** [api, membership, performance, addition, hil]
+
+## Lighter loads on hot paths
+
+**Design says:** Silent.
+
+**What was done:** Places that loaded full `User` rows, with their five eagerly loaded relationships, only to read a few columns now load columns only or skip those relationships:
+- `compare_user_sets` selects id, name, netid and email1, binding the ids as one array parameter.
+- The PI and group owner user lookup (`GET /users` for non-staff) uses `noload('*')` and returns at most 200 users a page.
+- The project permission checks (`security._get_project_or_404`, also used by the projects routes) leave `staff1_user`/`staff2_user` lazy, so a later query with load options still fills them in.
+- The managed project sync loads the listed users in one query.
+- Audit log reads load the actor and member user without their relationships, and the existence checks select ids only.
+
+`UserSetPost` caps `group_ids` at 100 and `user_ids` at 5,000.
+
+**Decided by:** HIL (user), as in [Set-based bulk membership changes](#set-based-bulk-membership-changes). The 100 and 5,000 caps and the 200-user lookup page are Claude's numbers.
+
+**Why:** These loads added about 10–20 queries to requests that used none of the data.
+
+**Impact:** A non-staff `GET /users?page_size=500` returns 200 rows; X-Total-Count is unchanged. A compare with more than 100 groups or 5,000 users on a side is a 422.
+
+**Tags:** [api, performance, permissions, addition, hil]
+
+## Audit log indexes for group history
+
+**Design says:** Silent on audit_log indexes.
+
+**What was done:** Migration `d8f2b6a4c1e7` adds partial indexes `ix_audit_log_member_group_id` and `ix_audit_log_caused_by`. `get_group_audit_log` resolves the group's deletion entries first and matches `caused_by` against those ids.
+
+**Decided by:** HIL (user), as in [Set-based bulk membership changes](#set-based-bulk-membership-changes).
+
+**Why:** Only `group_id` was indexed, so a group's history scanned the whole log twice per page (rows and count).
+
+**Impact:** The dev database has about 4,000 entries, where any plan is fast, so the gain was not measured there. The log still grows without limit; retention is not addressed.
+
+**Tags:** [api, audit, performance, addition, hil]
+
+## Membership view rewrite not shipped
+
+**Design says:** Silent; the performance audit proposed rewriting the views that join `SELECT DISTINCT group_id, user_id FROM group_effective_members` to use `EXISTS`.
+
+**What was done:** Nothing; the views are unchanged. The rewrite was measured on the dev database (25,557 effective rows, 8,649 users, 1,341 projects) with EXPLAIN ANALYZE in a read-only transaction, and returned the same rows as the current views:
+
+| Query | Current | `EXISTS` | `LATERAL` per project |
+|---|---|---|---|
+| `joined_projects` for one project | 15–24 ms | 34 ms | 3 ms |
+| `joined_projects` for 100 users | 21–30 ms | 35 ms | 15 ms |
+| `joined_projects` for one user | 1.4 ms | — | 9.5 ms |
+| `pi_projects` for 100 users | 18 ms | 39 ms | — |
+| `user_submit_nodes` for 100 users | 1 ms | 25 ms | — |
+
+The planner turned `EXISTS` into the same aggregate over the whole table and also made the `is_pi` check a full scan.
+
+**Decided by:** Autonomous (Claude). The user approved the fix before it was measured; dropping it was not discussed.
+
+**Why:** `EXISTS` was slower on every case measured. A `LATERAL` form speeds up a project's user list but slows the single-user load that `/me` and user pages make.
+
+**Alternatives considered:** `LATERAL` per project in the view; filtering on the project group id so the planner pushes it into the subquery (it did, but then hashed every user, about 14 ms).
+
+**Impact:** Project user lists still read the whole effective-members table, about 15–25 ms at the current size and growing linearly with it. A query for project user lists that does not go through the view, using the `LATERAL` shape, would cut that to a few milliseconds without touching single-user loads. Staff should confirm whether that is worth doing.
+
+**Tags:** [api, performance, views, omission, autonomous]
+

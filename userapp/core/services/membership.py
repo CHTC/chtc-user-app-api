@@ -8,8 +8,10 @@ it. Routes never touch those tables directly.
 from typing import Literal
 
 from fastapi import HTTPException
-from sqlalchemy import select, text, func
+from sqlalchemy import select, text, func, insert, delete, any_, bindparam, Integer
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from userapp.core.models.enum import AuditActionEnum, EntityManagerEnum
 from userapp.core.models.tables import Group, GroupMember, GroupEffectiveMember, User, SubmitNode, Project
@@ -71,6 +73,22 @@ _ADD_USER_EDGE_SQL = f"""
 _REMOVE_USER_EDGE_SQL = """
     DELETE FROM group_effective_members
     WHERE user_id = :uid AND path[cardinality(path)] = :gid
+"""
+
+# Users :uids joined group :gid: one row per path to :gid for each of them
+_ADD_USERS_EDGE_SQL = f"""
+    WITH RECURSIVE {_PATHS_TO_GROUP_CTE}
+    INSERT INTO group_effective_members (group_id, user_id, path)
+    SELECT up.id, u.id, up.path
+    FROM up
+    JOIN groups g ON g.id = up.id AND g.deleted_at IS NULL
+    CROSS JOIN unnest(CAST(:uids AS integer[])) AS u(id)
+"""
+
+# Users :uids left group :gid
+_REMOVE_USERS_EDGE_SQL = """
+    DELETE FROM group_effective_members
+    WHERE user_id = ANY(CAST(:uids AS integer[])) AND path[cardinality(path)] = :gid
 """
 
 # Group :mid joined group :gid: every path to :gid followed by every path from :mid down to a
@@ -242,6 +260,63 @@ async def get_live_group(session: AsyncSession, group_id: int, label: str = "Gro
     return group
 
 
+async def users_of_set(
+    session: AsyncSession, group_ids: list[int], user_ids: list[int], direct: bool = False,
+) -> set[int]:
+    """The members of the groups together with the users: effective members, or with direct the
+    users added to the groups themselves. 404 for a group that does not exist or is deleted, or a
+    user that does not exist."""
+
+    group_ids, user_ids = set(group_ids), set(user_ids)
+    if group_ids:
+        live = set((await session.execute(
+            select(Group.id).where(Group.id.in_(group_ids), Group.deleted_at.is_(None))
+        )).scalars())
+        missing = sorted(group_ids - live)
+        if missing:
+            raise HTTPException(status_code=404, detail=f"Group {missing[0]} not found")
+    if user_ids:
+        found = set((await session.execute(select(User.id).where(User.id.in_(user_ids)))).scalars())
+        missing = sorted(user_ids - found)
+        if missing:
+            raise HTTPException(status_code=404, detail=f"User {missing[0]} not found")
+
+    members = set(user_ids)
+    if group_ids and direct:
+        members |= set((await session.execute(
+            select(GroupMember.member_user_id).where(
+                GroupMember.group_id.in_(group_ids), GroupMember.member_user_id.is_not(None),
+            ).distinct()
+        )).scalars())
+    elif group_ids:
+        members |= set((await session.execute(
+            select(GroupEffectiveMember.user_id).where(GroupEffectiveMember.group_id.in_(group_ids)).distinct()
+        )).scalars())
+    return members
+
+
+async def compare_user_sets(
+    session: AsyncSession, left: tuple[list[int], list[int], bool], right: tuple[list[int], list[int], bool],
+) -> dict[str, list]:
+    """Splits the users of two sets, each given as (group_ids, user_ids, direct) as users_of_set
+    takes them, into only_left, both and only_right, each ordered by name then id"""
+
+    left_ids = await users_of_set(session, *left)
+    right_ids = await users_of_set(session, *right)
+    every = left_ids | right_ids
+    # The lookup columns only; one array parameter, however many users
+    users = (await session.execute(
+        select(User.id, User.name, User.netid, User.email1)
+        .where(User.id == any_(bindparam("ids", sorted(every), type_=ARRAY(Integer))))
+        .order_by(User.name, User.id)
+    )).mappings().all() if every else []
+    return {
+        "only_left": [user for user in users if user["id"] in left_ids and user["id"] not in right_ids],
+        "both": [user for user in users if user["id"] in left_ids and user["id"] in right_ids],
+        "only_right": [user for user in users if user["id"] not in left_ids],
+    }
+
+
 async def add_member(
     session: AsyncSession,
     *,
@@ -301,9 +376,18 @@ async def add_member(
     else:
         await session.execute(text(_ADD_GROUP_EDGE_SQL), {"gid": group_id, "mid": member_group_id})
 
-    # Loads member_user / member_group so the row can be returned as GroupMemberGet
-    await session.refresh(member)
     return member
+
+
+async def load_member(session: AsyncSession, member: GroupMember) -> GroupMember:
+    """The membership row with its server defaults and its member user and group loaded, for a
+    route that returns it as GroupMemberGet. The member user's own relationships are not loaded."""
+
+    return await session.scalar(
+        select(GroupMember).where(GroupMember.id == member.id)
+        .options(selectinload(GroupMember.member_user).noload("*"), selectinload(GroupMember.member_group))
+        .execution_options(populate_existing=True)
+    )
 
 
 async def remove_member(
@@ -348,6 +432,87 @@ async def remove_member(
         await session.execute(text(_REMOVE_USER_EDGE_SQL), {"gid": group_id, "uid": user_id})
     else:
         await session.execute(text(_REMOVE_GROUP_EDGE_SQL), {"gid": group_id, "mid": member_group_id})
+
+
+async def add_users(
+    session: AsyncSession,
+    *,
+    group_id: int,
+    user_ids,
+    actor_id: int | None,
+    caused_by: int | None = None,
+) -> None:
+    """Adds users as direct members of a group in a fixed number of statements, whatever their
+    number: the membership rows, one audit entry per user as add_member writes it, and the
+    effective rows for every path through the new edges. 404 for a missing group or user, 409 if
+    any of them is already a direct member."""
+
+    user_ids = list(dict.fromkeys(user_ids))
+    if not user_ids:
+        return
+    await lock_membership(session)
+    await get_live_group(session, group_id)
+
+    found = set((await session.execute(select(User.id).where(User.id.in_(user_ids)))).scalars())
+    missing = [user_id for user_id in user_ids if user_id not in found]
+    if missing:
+        raise HTTPException(status_code=404, detail=f"User {missing[0]} not found")
+    existing = await session.scalar(
+        select(GroupMember.member_user_id).where(
+            GroupMember.group_id == group_id, GroupMember.member_user_id.in_(user_ids),
+        ).limit(1)
+    )
+    if existing is not None:
+        raise HTTPException(status_code=409, detail=f"User {existing} is already a direct member of this group")
+
+    # Pending ORM changes have to be visible to the statements below
+    await session.flush()
+    await session.execute(
+        insert(GroupMember.__table__),
+        [{"group_id": group_id, "member_user_id": user_id} for user_id in user_ids],
+    )
+    await audit.log_many(session, [
+        {"action": AuditActionEnum.member_added, "actor_id": actor_id, "group_id": group_id,
+         "member_user_id": user_id, "caused_by": caused_by}
+        for user_id in user_ids
+    ])
+    await session.execute(text(_ADD_USERS_EDGE_SQL), {"gid": group_id, "uids": user_ids})
+
+
+async def remove_users(
+    session: AsyncSession,
+    *,
+    group_id: int,
+    user_ids,
+    actor_id: int | None,
+    caused_by: int | None = None,
+) -> None:
+    """Removes users' direct memberships of a group in a fixed number of statements, whatever their
+    number, with an audit entry per user as remove_member writes it. Effective membership gained
+    through other paths stays. 404 if any of them is not a direct member."""
+
+    user_ids = list(dict.fromkeys(user_ids))
+    if not user_ids:
+        return
+    await lock_membership(session)
+
+    await session.flush()
+    removed = set((await session.execute(
+        delete(GroupMember.__table__).where(
+            GroupMember.__table__.c.group_id == group_id,
+            GroupMember.__table__.c.member_user_id.in_(user_ids),
+        ).returning(GroupMember.__table__.c.member_user_id)
+    )).scalars())
+    missing = [user_id for user_id in user_ids if user_id not in removed]
+    if missing:
+        raise HTTPException(status_code=404, detail=f"User {missing[0]} is not a direct member of this group")
+
+    await audit.log_many(session, [
+        {"action": AuditActionEnum.member_removed, "actor_id": actor_id, "group_id": group_id,
+         "member_user_id": user_id, "caused_by": caused_by}
+        for user_id in user_ids
+    ])
+    await session.execute(text(_REMOVE_USERS_EDGE_SQL), {"gid": group_id, "uids": user_ids})
 
 
 async def remove_user_from_group_tree(
@@ -594,37 +759,30 @@ async def delete_group(session: AsyncSession, *, group_id: int, actor_id: int | 
         session, action=AuditActionEnum.group_deleted, actor_id=actor_id, group_id=group_id, details=names,
     )
 
-    # Memberships in both directions: the group's own members and its membership in other groups
-    memberships = (await session.execute(
-        select(GroupMember).where((GroupMember.group_id == group_id) | (GroupMember.member_group_id == group_id))
-    )).scalars().all()
-    for membership in memberships:
-        await audit.log(
-            session,
-            action=AuditActionEnum.member_removed,
-            actor_id=actor_id,
-            group_id=membership.group_id,
-            member_user_id=membership.member_user_id,
-            member_group_id=membership.member_group_id,
-            caused_by=deleted.id,
-            details={"reason": "group_deleted"},
-        )
-        await session.delete(membership)
-    await session.flush()
+    # Memberships in both directions, the group's own members and its membership in other groups,
+    # deleted in one statement and logged in another
+    members = GroupMember.__table__
+    removed = (await session.execute(
+        delete(members).where((members.c.group_id == group_id) | (members.c.member_group_id == group_id))
+        .returning(members.c.group_id, members.c.member_user_id, members.c.member_group_id)
+    )).all()
+    await audit.log_many(session, [
+        {"action": AuditActionEnum.member_removed, "actor_id": actor_id, "group_id": row.group_id,
+         "member_user_id": row.member_user_id, "member_group_id": row.member_group_id,
+         "caused_by": deleted.id, "details": {"reason": "group_deleted"}}
+        for row in removed
+    ])
 
     # Groups this one owned become staff-only
     owned = (await session.execute(select(Group).where(Group.owner_group_id == group_id))).scalars().all()
     for owned_group in owned:
         owned_group.owner_group_id = None
-        await audit.log(
-            session,
-            action=AuditActionEnum.owner_group_changed,
-            actor_id=actor_id,
-            group_id=owned_group.id,
-            member_group_id=group_id,
-            caused_by=deleted.id,
-            details={"old": group_id, "new": None, "reason": "group_deleted"},
-        )
+    await audit.log_many(session, [
+        {"action": AuditActionEnum.owner_group_changed, "actor_id": actor_id, "group_id": owned_group.id,
+         "member_group_id": group_id, "caused_by": deleted.id,
+         "details": {"old": group_id, "new": None, "reason": "group_deleted"}}
+        for owned_group in owned
+    ])
 
     # Access entries that pointed at the group keep existing but grant access to no one. The audit
     # hook logs each cleared reference, linked to the deletion.

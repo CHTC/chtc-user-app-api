@@ -3,11 +3,11 @@ from fastapi import APIRouter, Depends, Response, HTTPException
 from sqlalchemy import select
 
 from userapp.core.models.enum import AuditActionEnum
-from userapp.core.models.tables import Group as GroupTable, GroupMember
+from userapp.core.models.tables import Group as GroupTable, GroupMember, with_member_count
 from userapp.core.models.views import GroupMembersView
 from userapp.core.schemas.general import GroupMembersView as GroupMembersViewSchema, GroupMembersLookupView
 from userapp.core.schemas.groups import GroupGet, GroupPost, GroupPatch, GroupMemberGet, GroupMemberPost, \
-    GroupMemberOfGet, GroupUserRemovalGet
+    GroupMemberOfGet, GroupUserRemovalGet, GroupComparePost, GroupCompareGet
 from userapp.core.schemas.group_access import GroupAccessGet
 from userapp.core.schemas.users import UserLookupGet
 from userapp.core.services import audit, membership
@@ -20,6 +20,7 @@ from userapp.api.util import list_select_stmt, get_one_endpoint
 from userapp.api.routes._util import check_filter_columns
 
 GroupMemberGet.model_rebuild(_types_namespace={'UserLookupGet': UserLookupGet})
+GroupCompareGet.model_rebuild(_types_namespace={'UserLookupGet': UserLookupGet})
 
 
 router = APIRouter(
@@ -60,7 +61,7 @@ async def get_groups(
     # include_deleted and administered are this route's own parameters, not column filters
     filter_query_params = [param for param in filter_query_params if param[0] not in ("include_deleted", "administered")]
 
-    select_stmt = select(GroupTable)
+    select_stmt = with_member_count(select(GroupTable))
     if is_admin:
         if not include_deleted:
             select_stmt = select_stmt.where(GroupTable.deleted_at.is_(None))
@@ -93,7 +94,10 @@ async def create_group(group: GroupPost, session=Depends(session_generator), use
 
 @router.get("/{group_id}", dependencies=[Depends(check_can_view_group)])
 async def get_group(group_id: int, session=Depends(session_generator)) -> GroupGet:
-    return await get_one_endpoint(session, GroupTable, group_id)
+    group = await session.scalar(with_member_count(select(GroupTable).where(GroupTable.id == group_id)))
+    if group is None:
+        raise HTTPException(status_code=404, detail="Item not found")
+    return group
 
 
 @router.put("/{group_id}", status_code=200, dependencies=[Depends(check_is_admin)])
@@ -222,13 +226,13 @@ async def add_group_member(
     if member.group_id is not None and not is_admin:
         raise HTTPException(status_code=403, detail="Only staff can add a group as a member")
 
-    return await membership.add_member(
+    return await membership.load_member(session, await membership.add_member(
         session,
         group_id=group_id,
         actor_id=_actor_id(user_token),
         user_id=member.user_id,
         member_group_id=member.group_id,
-    )
+    ))
 
 
 @router.delete("/{group_id}/members/users/{user_id}", status_code=204, dependencies=[Depends(check_can_administer_group)])
@@ -291,3 +295,39 @@ async def get_group_member_of(group_id: int, session=Depends(session_generator))
         select(GroupTable).where(GroupTable.id.in_(paths.keys())).order_by(GroupTable.id)
     )).scalars().all()
     return [{"group": group, "paths": paths[group.id]} for group in groups]
+
+
+async def check_can_compare(
+    body: GroupComparePost,
+    session=Depends(session_generator),
+    is_admin=Depends(is_admin),
+    user_token=Depends(get_user_from_cookie),
+) -> None:
+    """Staff, or a caller who administers every group either set names; one who names users only
+    must administer some group, as looking users up requires"""
+
+    if is_admin:
+        return
+    if user_token is not None:
+        group_ids = set(body.left.group_ids) | set(body.right.group_ids)
+        if group_ids:
+            allowed = await membership.administrable_group_ids(session, user_token.user_id)
+            if group_ids <= allowed:
+                return
+        elif await membership.administers_any_group(session, user_token.user_id):
+            return
+    raise HTTPException(status_code=403, detail="User may not compare these groups")
+
+
+@router.post("/compare", dependencies=[Depends(check_can_compare)])
+async def compare_groups(body: GroupComparePost, session=Depends(session_generator)) -> GroupCompareGet:
+    """The users of two sets, each the members of its group_ids (effective members, or with direct
+    only the users added to the groups themselves) together with its user_ids, split into those
+    only in left, those in both and those only in right. Staff, or a caller who administers every
+    group named. 404 for a group that does not exist or is deleted, or a user that does not exist."""
+
+    return await membership.compare_user_sets(
+        session,
+        (body.left.group_ids, body.left.user_ids, body.left.direct),
+        (body.right.group_ids, body.right.user_ids, body.right.direct),
+    )

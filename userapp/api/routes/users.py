@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
-from sqlalchemy.orm import selectinload, joinedload
+from sqlalchemy.orm import selectinload, joinedload, noload
 from starlette.responses import Response
 
 from userapp.core.schemas.groups import GroupGet
@@ -42,6 +42,7 @@ router = APIRouter(
 
 # The columns a PI or group owner may see and filter on when looking users up
 _LOOKUP_COLUMNS = set(UserLookupGet.model_fields)
+LOOKUP_PAGE_SIZE = 200
 
 
 @router.get("")
@@ -64,7 +65,11 @@ async def get_users(
         raise HTTPException(status_code=403, detail="User is not an admin")
 
     check_filter_columns(filter_query_params, _LOOKUP_COLUMNS)
-    rows = await list_endpoint(session, UserTable, response, filter_query_params, page, page_size)
+    # Lookups load the users' columns only, and at most LOOKUP_PAGE_SIZE of them a page
+    rows = await list_endpoint(
+        session, UserTable, response, filter_query_params, page, min(page_size, LOOKUP_PAGE_SIZE),
+        load_options=[noload("*")],
+    )
     return [UserLookupGet.model_validate(row) for row in rows]
 
 

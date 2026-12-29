@@ -139,6 +139,35 @@ async def log(
     return entry
 
 
+async def log_many(session: AsyncSession, entries: list[dict]) -> None:
+    """Append several audit rows in one statement. Each entry takes log()'s keyword arguments and
+    is recorded as log() records it; nothing is returned, so no entry can be another's caused_by."""
+
+    if not entries:
+        return
+    extra = _context(session).details()
+    rows = []
+    for entry in entries:
+        group_id, entity, entity_id = entry.get("group_id"), entry.get("entity"), entry.get("entity_id")
+        if entity is None and group_id is not None:
+            entity, entity_id = "groups", group_id
+        details = entry.get("details")
+        if extra:
+            details = {**(details or {}), **extra}
+        rows.append({
+            "action": entry["action"],
+            "actor_id": entry.get("actor_id"),
+            "group_id": group_id,
+            "member_user_id": entry.get("member_user_id"),
+            "member_group_id": entry.get("member_group_id"),
+            "caused_by": entry.get("caused_by"),
+            "details": details,
+            "entity": entity,
+            "entity_id": None if entity_id is None else str(entity_id),
+        })
+    await session.execute(insert(AuditLog.__table__), rows)
+
+
 @contextmanager
 def cause(session: AsyncSession, *, caused_by: int | None = None, reason: str | None = None):
     """Rows flushed inside the block are logged with this caused_by and details.reason. Flush

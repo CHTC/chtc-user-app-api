@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from starlette.responses import JSONResponse, Response, RedirectResponse
 from jose import JWTError, jwt
 from sqlalchemy.future import select
+from sqlalchemy.orm import lazyload
 from passlib.context import CryptContext
 from passlib.exc import UnknownHashError
 
@@ -283,7 +284,12 @@ async def is_group_administrator_of_any(session=Depends(session_generator), is_a
 
 
 async def _get_project_or_404(session, project_id: int) -> Project:
-    project = await session.get(Project, project_id)
+    """The project without its staff users, which a later query with load options still fills in"""
+
+    project = await session.scalar(
+        select(Project).where(Project.id == project_id)
+        .options(lazyload(Project.staff1_user), lazyload(Project.staff2_user))
+    )
     if project is None:
         raise HTTPException(status_code=404, detail="Project not found")
     return project

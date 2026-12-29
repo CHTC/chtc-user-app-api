@@ -9,6 +9,7 @@ from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
+from sqlalchemy.orm import noload
 
 from userapp.core.models.enum import AuditActionEnum, EntityManagerEnum
 from userapp.core.models.tables import GroupMember, Project, Group, User
@@ -60,11 +61,8 @@ async def _sync_direct_users(session, group: Group, manager: EntityManagerEnum, 
         )
     )).scalars())
 
-    for user_id in existing - desired:
-        await membership.remove_member(session, group_id=group.id, actor_id=actor_id, user_id=user_id)
-
-    for user_id in desired - existing:
-        await membership.add_member(session, group_id=group.id, actor_id=actor_id, user_id=user_id)
+    await membership.remove_users(session, group_id=group.id, user_ids=sorted(existing - desired), actor_id=actor_id)
+    await membership.add_users(session, group_id=group.id, user_ids=sorted(desired - existing), actor_id=actor_id)
 
 
 def create_managed_router(
@@ -139,8 +137,11 @@ def create_managed_router(
 
         # is_primary lives on the user, so a sync can only set or clear it for users it lists;
         # users it removes keep their primary project
-        for user_id, entry in desired.items():
-            user = await session.get(User, user_id)
+        listed = (await session.execute(
+            select(User).where(User.id.in_(desired.keys())).options(noload("*"))
+        )).scalars().all()
+        for user in listed:
+            entry = desired[user.id]
             if entry.is_primary:
                 await set_primary_project(session, user, project_id)
             elif user.primary_project_id == project_id:

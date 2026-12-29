@@ -2,9 +2,9 @@ from typing import List, Optional
 
 from sqlalchemy import BigInteger, CheckConstraint, Column, Integer, String, Boolean, Text, TIMESTAMP, ForeignKey, \
     UniqueConstraint, func, VARCHAR, \
-    Table, Index, null
+    Table, Index, null, text
 from sqlalchemy import select
-from sqlalchemy.orm import Mapped, relationship, column_property
+from sqlalchemy.orm import Mapped, relationship, column_property, query_expression, with_expression
 from sqlalchemy import Enum as SQLEnum
 from sqlalchemy.dialects.postgresql import JSONB, ARRAY
 
@@ -98,6 +98,24 @@ class GroupEffectiveMember(Base):
     user_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), primary_key=True)
     # Group ids from group_id down to the group the user is a direct member of
     path = Column(ARRAY(Integer), primary_key=True)
+
+
+# How many distinct users are in the group, directly or through groups in it. None unless the
+# query asks for it with with_member_count, so loads that do not show it pay nothing.
+Group.member_count = query_expression()
+_GROUP_MEMBER_COUNT = (
+    select(func.count(func.distinct(GroupEffectiveMember.user_id)))
+    .where(GroupEffectiveMember.group_id == Group.__table__.c.id)
+    .correlate_except(GroupEffectiveMember)
+    .scalar_subquery()
+)
+
+
+def with_member_count(stmt):
+    """stmt, a select of Group, loading Group.member_count. Groups already in the session are
+    refreshed so they carry the count too."""
+    return stmt.options(with_expression(Group.member_count, _GROUP_MEMBER_COUNT)).execution_options(
+        populate_existing=True)
 
 
 class Note(Base):
@@ -362,6 +380,8 @@ class AuditLog(Base):
         Index('ix_audit_log_member_user_id', 'member_user_id'),
         Index('ix_audit_log_occurred_at', 'occurred_at'),
         Index('ix_audit_log_entity', 'entity', 'entity_id'),
+        Index('ix_audit_log_member_group_id', 'member_group_id', postgresql_where=text('member_group_id IS NOT NULL')),
+        Index('ix_audit_log_caused_by', 'caused_by', postgresql_where=text('caused_by IS NOT NULL')),
     )
     id = Column(BigInteger, primary_key=True)
     occurred_at = Column(TIMESTAMP, nullable=False, server_default=func.now())

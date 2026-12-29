@@ -129,6 +129,47 @@ class TestIncrementalPaths:
 
         assert _effective_rows(groups), "the sequence should leave some effective membership to compare"
 
+    def test_bulk_syncs_match_a_full_rewrite(self, existing_admin_client, make_group, people):
+        """A managed sync adds and removes many users at once; mixed with group edges, the table
+        still holds exactly what a full rewrite would"""
+        rng = random.Random(20261217)
+        groups = [make_group()['id'] for _ in range(5)]
+        users = [p['id'] for p in people]
+        client = existing_admin_client
+
+        for step in range(60):
+            g = rng.choice(groups)
+            if rng.random() < 0.5:
+                chosen = rng.sample(users, rng.randint(0, len(users)))
+                synced = client.put(f"/managed/manifest/groups/{g}/users", json=[{"user_id": u} for u in chosen])
+                assert synced.status_code == 200, synced.text
+            else:
+                m = rng.choice(groups)
+                if rng.random() < 0.6:
+                    client.post(f"/groups/{g}/members", json={"group_id": m})  # 400 on a cycle
+                else:
+                    client.delete(f"/groups/{g}/members/groups/{m}")
+            assert _effective_rows(groups) == _rewritten_rows(groups), f"diverged at step {step}"
+
+        assert _effective_rows(groups), "the sequence should leave some effective membership to compare"
+
+    def test_bulk_sync_logs_each_user(self, existing_admin_client, make_group, people):
+        g = make_group()['id']
+        ids = sorted(p['id'] for p in people)
+        client = existing_admin_client
+
+        assert client.put(f"/managed/manifest/groups/{g}/users", json=[{"user_id": u} for u in ids[:3]]).status_code == 200
+        assert client.put(f"/managed/manifest/groups/{g}/users", json=[{"user_id": u} for u in ids[1:]]).status_code == 200
+
+        entries = _sql(
+            "SELECT action, member_user_id, entity, entity_id FROM audit_log "
+            "WHERE group_id = :g AND action IN ('member_added', 'member_removed') ORDER BY id", g=g,
+        )
+        assert [(e['action'], e['member_user_id']) for e in entries] == [
+            *[('member_added', u) for u in ids[:3]], ('member_removed', ids[0]), ('member_added', ids[3]),
+        ]
+        assert {(e['entity'], e['entity_id']) for e in entries} == {('groups', str(g))}
+
 
 class TestEffectiveMembership:
 
@@ -456,6 +497,20 @@ class TestOwnersAdministerGroups:
 
         owners = existing_admin_client.get(f"/groups/{owned['owners']['id']}").json()
         assert owners['owner_group_name'] is None
+
+    def test_groups_count_distinct_effective_members(self, existing_admin_client, make_group, people, group_member):
+        outer, inner = make_group(), make_group()
+        assert existing_admin_client.get(f"/groups/{outer['id']}").json()['member_count'] == 0
+
+        group_member(outer['id'], user_id=people[0]['id'])
+        group_member(outer['id'], user_id=people[1]['id'])
+        group_member(inner['id'], user_id=people[1]['id'])
+        group_member(inner['id'], user_id=people[2]['id'])
+        group_member(outer['id'], member_group_id=inner['id'])
+
+        assert existing_admin_client.get(f"/groups/{outer['id']}").json()['member_count'] == 3
+        listed = existing_admin_client.get("/groups?page_size=1000").json()
+        assert [g['member_count'] for g in listed if g['id'] == inner['id']] == [2]
 
     LOOKUP_FIELDS = {"id", "name", "netid", "email1"}
 
