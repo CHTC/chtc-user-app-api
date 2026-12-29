@@ -4,12 +4,17 @@ import hmac
 import json
 import random
 from functools import partial
+from typing import get_args, get_origin
 
 import httpx
 import pytest
+from fastapi.routing import iter_route_contexts
 from httpx import Client
+from pydantic import BaseModel
 
 from userapp.api import webhooks
+from userapp.api.tests.fake_data import project_data_f, user_data_f, user_form_data_f
+from userapp.main import create_app
 
 TEST_ENCRYPTION_KEY = "00" * 32
 # Nothing listens here, deliveries in these tests are captured before they are sent
@@ -369,3 +374,230 @@ class TestWebhookDelivery:
         r = existing_admin_client.post("/groups", json={"name": f"Test_Group_{random.randint(1, 10000000)}"})
         assert r.status_code == 201
         existing_admin_client.delete(f"/groups/{r.json()['id']}")
+
+
+def _delivered(deliveries: list, method: str, path: str):
+    """The data of the only delivery, checking it was sent for this request"""
+
+    assert len(deliveries) == 1
+    assert deliveries[0]["body"]["method"] == method
+    assert deliveries[0]["body"]["path"] == path
+    return deliveries[0]["body"]["data"]
+
+
+def _get_one(client: Client, path: str, **filters) -> dict:
+    """The only item a list endpoint returns for these filters"""
+
+    r = client.get(path, params={k: f"eq.{v}" for k, v in filters.items()})
+    assert r.status_code == 200, r.text
+    assert len(r.json()) == 1
+    return r.json()[0]
+
+
+class TestWebhookDataMatchesApi:
+    """Each route sends the object the API returns for it: after the request, or for a DELETE before it"""
+
+    def test_create_user(self, existing_admin_client: Client, webhook_factory, deliveries, project: dict):
+        webhook_factory("POST", "/users")
+
+        r = existing_admin_client.post("/users", json=user_data_f(0, project["id"]))
+        assert r.status_code == 201, r.text
+        user = existing_admin_client.get(f"/users/{r.json()['id']}").json()
+        existing_admin_client.delete(f"/users/{user['id']}")
+
+        assert _delivered(deliveries, "POST", "/users") == user
+
+    def test_update_user(self, existing_admin_client: Client, webhook_factory, deliveries, user: dict):
+        webhook_factory("PATCH", "/users/{user_id}")
+
+        r = existing_admin_client.patch(f"/users/{user['id']}", json={"name": "Renamed User", "submit_nodes": []})
+        assert r.status_code == 200, r.text
+
+        data = _delivered(deliveries, "PATCH", f"/users/{user['id']}")
+        assert data["name"] == "Renamed User"
+        assert data == existing_admin_client.get(f"/users/{user['id']}").json()
+
+    def test_delete_user(self, existing_admin_client: Client, webhook_factory, deliveries, user: dict):
+        webhook_factory("DELETE", "/users/{user_id}")
+
+        assert existing_admin_client.delete(f"/users/{user['id']}").status_code == 204
+
+        assert _delivered(deliveries, "DELETE", f"/users/{user['id']}") == user
+
+    @pytest.mark.parametrize("route", ["/users/{user_id}/groups/{group_id}", "/groups/{group_id}/users/{user_id}"])
+    def test_update_group_membership(self, existing_admin_client: Client, webhook_factory, deliveries, user: dict, route: str):
+        webhook_factory("PATCH", route)
+        group = _get_one(existing_admin_client, f"/users/{user['id']}/groups")
+        path = route.format(user_id=user["id"], group_id=group["group_id"])
+
+        r = existing_admin_client.patch(path, json={"managed_by": "MANIFEST"})
+        assert r.status_code == 200, r.text
+
+        data = _delivered(deliveries, "PATCH", path)
+        assert data["managed_by"] != group["managed_by"]
+        assert data == _get_one(existing_admin_client, f"/users/{user['id']}/groups")
+
+    @pytest.mark.parametrize("route", ["/users/{user_id}/projects/{project_id}", "/projects/{project_id}/users/{user_id}"])
+    def test_update_project_membership(self, existing_admin_client: Client, webhook_factory, deliveries, user: dict, route: str):
+        webhook_factory("PATCH", route)
+        project = _get_one(existing_admin_client, f"/users/{user['id']}/projects")
+        path = route.format(user_id=user["id"], project_id=project["project_id"])
+
+        r = existing_admin_client.patch(path, json={"role": "PI"})
+        assert r.status_code == 200, r.text
+
+        data = _delivered(deliveries, "PATCH", path)
+        assert data["role"] != project["role"]
+        assert data == _get_one(existing_admin_client, f"/users/{user['id']}/projects")
+
+    def test_create_project(self, existing_admin_client: Client, webhook_factory, deliveries, existing_admin_user: dict):
+        webhook_factory("POST", "/projects")
+
+        r = existing_admin_client.post("/projects", json=project_data_f(staff1=existing_admin_user["id"]))
+        assert r.status_code == 201, r.text
+        project = existing_admin_client.get(f"/projects/{r.json()['id']}").json()
+        existing_admin_client.delete(f"/projects/{project['id']}")
+
+        assert _delivered(deliveries, "POST", "/projects") == project
+
+    def test_update_project(self, existing_admin_client: Client, webhook_factory, deliveries, project: dict):
+        webhook_factory("PUT", "/projects/{project_id}")
+
+        r = existing_admin_client.put(f"/projects/{project['id']}", json={"display_name": "Renamed Project"})
+        assert r.status_code == 200, r.text
+
+        data = _delivered(deliveries, "PUT", f"/projects/{project['id']}")
+        assert data["display_name"] == "Renamed Project"
+        assert data == existing_admin_client.get(f"/projects/{project['id']}").json()
+
+    def test_delete_project(self, existing_admin_client: Client, webhook_factory, deliveries, project: dict):
+        webhook_factory("DELETE", "/projects/{project_id}")
+        before = existing_admin_client.get(f"/projects/{project['id']}").json()
+
+        assert existing_admin_client.delete(f"/projects/{project['id']}").status_code == 204
+
+        assert _delivered(deliveries, "DELETE", f"/projects/{project['id']}") == before
+
+    def test_create_and_update_note(self, existing_admin_client: Client, webhook_factory, deliveries, filled_out_project: dict):
+        webhook_factory("POST", "/projects/{project_id}/notes")
+        webhook_factory("PUT", "/projects/{project_id}/notes/{note_id}")
+        notes_path = f"/projects/{filled_out_project['id']}/notes"
+        first_user, second_user = [u["id"] for u in filled_out_project["users"]]
+
+        r = existing_admin_client.post(notes_path, json={"note": "Created", "ticket": "12345", "users": [first_user]})
+        assert r.status_code == 201, r.text
+        note_path = f"{notes_path}/{r.json()['id']}"
+        assert _delivered(deliveries, "POST", notes_path) == existing_admin_client.get(note_path).json()
+
+        deliveries.clear()
+        r = existing_admin_client.put(note_path, json={"note": "Updated", "ticket": "12345", "users": [second_user]})
+        assert r.status_code == 200, r.text
+        data = _delivered(deliveries, "PUT", note_path)
+        assert data["note"] == "Updated"
+        assert data == existing_admin_client.get(note_path).json()
+
+    def test_create_update_and_delete_submit_node(self, existing_admin_client: Client, webhook_factory, deliveries, group: dict):
+        webhook_factory("POST", "/submit_nodes")
+        webhook_factory("PUT", "/submit_nodes/{submit_node_id}")
+        webhook_factory("DELETE", "/submit_nodes/{submit_node_id}")
+        name = f"test-submit-{random.randint(1, 10000000)}"
+
+        r = existing_admin_client.post("/submit_nodes", json={"name": name, "group_id": group["id"]})
+        assert r.status_code == 201, r.text
+        submit_node_id = r.json()["id"]
+        path = f"/submit_nodes/{submit_node_id}"
+        assert _delivered(deliveries, "POST", "/submit_nodes") == _get_one(existing_admin_client, "/submit_nodes", id=submit_node_id)
+
+        deliveries.clear()
+        r = existing_admin_client.put(path, json={"name": f"{name}-renamed", "group_id": group["id"]})
+        assert r.status_code == 200, r.text
+        submit_node = _get_one(existing_admin_client, "/submit_nodes", id=submit_node_id)
+        assert submit_node["name"] == f"{name}-renamed"
+        assert _delivered(deliveries, "PUT", path) == submit_node
+
+        deliveries.clear()
+        assert existing_admin_client.delete(path).status_code == 204
+        assert _delivered(deliveries, "DELETE", path) == submit_node
+
+    def test_create_and_update_user_application(self, existing_admin_client: Client, nonadmin_client: Client, webhook_factory, deliveries, user: dict):
+        webhook_factory("POST", "/forms/user-applications")
+        webhook_factory("PATCH", "/forms/user-applications/{form_id}")
+        existing_admin_client.patch(f"/users/{user['id']}", json={"active": False})
+
+        r = nonadmin_client.post("/forms/user-applications", json=user_form_data_f())
+        assert r.status_code == 201, r.text
+        form_id = r.json()["id"]
+        assert _delivered(deliveries, "POST", "/forms/user-applications") == \
+            _get_one(existing_admin_client, "/forms/user-applications", id=form_id)
+
+        deliveries.clear()
+        r = existing_admin_client.patch(f"/forms/user-applications/{form_id}", json={"status": "DENIED"})
+        assert r.status_code == 200, r.text
+        data = _delivered(deliveries, "PATCH", f"/forms/user-applications/{form_id}")
+        assert data["status"] == "DENIED"
+        assert data == _get_one(existing_admin_client, "/forms/user-applications", id=form_id)
+
+    @pytest.mark.parametrize("manager", ["manifest", "morgridge-ad"])
+    def test_sync_project_users(self, existing_admin_client: Client, webhook_factory, deliveries, project: dict, user: dict, manager: str):
+        webhook_factory("PUT", f"/managed/{manager}/projects/{{project_id}}/users")
+        path = f"/managed/{manager}/projects/{project['id']}/users"
+
+        r = existing_admin_client.put(path, json=[{"user_id": user["id"], "is_primary": False}])
+        assert r.status_code == 200, r.text
+        assert _delivered(deliveries, "PUT", path) == [_get_one(existing_admin_client, f"/projects/{project['id']}/users")]
+
+        deliveries.clear()
+        assert existing_admin_client.put(path, json=[]).status_code == 200
+        assert _delivered(deliveries, "PUT", path) == []
+
+    @pytest.mark.parametrize("manager", ["manifest", "morgridge-ad"])
+    def test_sync_group_users(self, existing_admin_client: Client, webhook_factory, deliveries, group: dict, user: dict, manager: str):
+        webhook_factory("PUT", f"/managed/{manager}/groups/{{group_id}}/users")
+        path = f"/managed/{manager}/groups/{group['id']}/users"
+
+        r = existing_admin_client.put(path, json=[{"user_id": user["id"]}])
+        assert r.status_code == 200, r.text
+        assert _delivered(deliveries, "PUT", path) == \
+            [_get_one(existing_admin_client, f"/users/{user['id']}/groups", group_id=group["id"])]
+
+        deliveries.clear()
+        assert existing_admin_client.put(path, json=[]).status_code == 200
+        assert _delivered(deliveries, "PUT", path) == []
+
+    def test_post_me(self, existing_admin_client: Client, webhook_factory, deliveries):
+        webhook_factory("POST", "/me")
+
+        assert existing_admin_client.post("/me").status_code == 200
+
+        assert _delivered(deliveries, "POST", "/me") == existing_admin_client.get("/me").json()
+
+
+class TestWebhookRouteCoverage:
+
+    @staticmethod
+    def _sends_object(method: str, route) -> bool:
+        """The route records an object for webhooks, or its response is one. A DELETE always has to
+        record it, its response is never sent."""
+
+        if "set_webhook_data" in route.endpoint.__code__.co_names:
+            return True
+        if method == "DELETE":
+            return False
+        model = route.response_model
+        if get_origin(model) is list:
+            model = get_args(model)[0]
+        return isinstance(model, type) and issubclass(model, BaseModel)
+
+    def test_every_route_sends_an_object(self):
+        """A route that deletes or only returns a message has to call set_webhook_data"""
+
+        routes = {
+            (method, rc.path): rc.original_route
+            for rc in iter_route_contexts(create_app().routes)
+            for method in webhooks.WEBHOOK_METHODS & set(rc.methods or [])
+            if not rc.path.startswith(webhooks.BLOCKED_ROUTE_PREFIXES)
+        }
+        assert ("POST", "/groups") in routes
+
+        missing = [key for key, route in routes.items() if not self._sends_object(key[0], route)]
+        assert missing == []
