@@ -3,10 +3,31 @@ from sqlalchemy import select, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from userapp.core.models.tables import User, UserProject, UserGroup, SubmitNode
-from userapp.core.models.views import JoinedProjectView, UserGroupView
+from userapp.core.models.views import GroupUserView, JoinedProjectView, UserGroupView
 from userapp.core.schemas.user_project import UserProjectPatch
 from userapp.core.schemas.user_group import UserGroupPatch
 from userapp.core.schemas.user_submit import UserSubmitPost
+from userapp.api.util import get_one_select_stmt
+
+
+async def _get_group_user(session: AsyncSession, group_id: int, user_id: int) -> GroupUserView:
+    """Get a user in the context of a group. Raises 404 if no such membership exists."""
+
+    select_stmt = select(GroupUserView).where(
+        GroupUserView.group_id == group_id,
+        GroupUserView.user_id == user_id,
+    )
+    return await get_one_select_stmt(session, select_stmt, detail="User not found in group")
+
+
+async def _get_project_user(session: AsyncSession, project_id: int, user_id: int) -> JoinedProjectView:
+    """Get a user in the context of a project. Raises 404 if no such membership exists."""
+
+    select_stmt = select(JoinedProjectView).where(
+        JoinedProjectView.project_id == project_id,
+        JoinedProjectView.id == user_id,
+    )
+    return await get_one_select_stmt(session, select_stmt, detail="User not found in project")
 
 
 async def _patch_user_submit_nodes(

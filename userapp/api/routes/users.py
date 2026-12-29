@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload, joinedload
 from starlette.responses import Response
@@ -20,6 +20,7 @@ from userapp.core.models.views import JoinedProjectView as JoinedProjectViewTabl
     UserSubmitView, UserGroupView as UserGroupViewTable
 from userapp.core.models.tables import User as UserTable, UserProject, Group, UserGroup, Note as NoteTable
 from userapp.api.load_options import user_load_options
+from userapp.api.webhooks import set_webhook_data
 from userapp.api.routes._util import _patch_user_submit_nodes, _patch_user_project, _patch_user_group
 
 # Rebuild field for those that would cause circular imports
@@ -46,7 +47,9 @@ async def get_users(response: Response, page: int = 0, page_size: int = 100, fil
 
 
 @router.delete("/{user_id}", status_code=204)
-async def delete_user(user_id: int, session=Depends(session_generator), check_is_admin=Depends(check_is_admin)) -> None:
+async def delete_user(request: Request, user_id: int, session=Depends(session_generator), check_is_admin=Depends(check_is_admin)) -> None:
+    user = await get_one_endpoint(session, UserTable, user_id, load_options=user_load_options)
+    set_webhook_data(request, UserGetFull, user)
     await delete_one_endpoint(session, UserTable, user_id)
 
 

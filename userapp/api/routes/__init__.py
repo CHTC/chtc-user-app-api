@@ -7,6 +7,7 @@ from .security import router as security_router
 from .submit_nodes import router as submit_nodes_router
 from .users import router as users_router
 from .tokens import router as tokens_router
+from .webhooks import router as webhooks_router
 from .routes import router as routes_router
 from .fields_of_science import router as fields_of_science_router
 from .college_and_departments import router as college_and_departments_router
@@ -22,6 +23,7 @@ all_routers = [
     submit_nodes_router,
     users_router,
     tokens_router,
+    webhooks_router,
     fields_of_science_router,
     college_and_departments_router
 ]
