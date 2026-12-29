@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Response, Depends, HTTPException
+from fastapi import APIRouter, Request, Response, Depends, HTTPException
 from sqlalchemy import delete, select
 
 from userapp.core.schemas.project_note import ProjectNotePost
@@ -16,7 +16,8 @@ from userapp.core.schemas.general import JoinedProjectView as JoinedProjectViewS
 from userapp.core.models.tables import Project as ProjectTable, Note as NoteTable, UserNote, User, UserProject
 from userapp.core.models.views import JoinedProjectView as JoinedProjectViewTable
 from userapp.core.schemas.users import UserGet
-from userapp.api.routes._util import _patch_user_project
+from userapp.api.routes._util import _get_project_user, _patch_user_project
+from userapp.api.webhooks import set_webhook_data
 
 # Rebuild fields that use forward references to avoid circular imports
 NoteGet.model_rebuild(_types_namespace={'UserGet': UserGet})
@@ -43,8 +44,11 @@ async def get_projects(response: Response, page: int = 0, page_size: int = 100, 
 
 
 @router.delete("/{project_id}", status_code=204)
-async def delete_project(project_id: int, session=Depends(session_generator)) -> None:
+async def delete_project(request: Request, project_id: int, session=Depends(session_generator)) -> None:
     """Delete a project by ID"""
+
+    project = await get_one_endpoint(session, ProjectTable, project_id, load_options=project_load_options)
+    set_webhook_data(request, ProjectGetFull, project)
 
     await delete_one_endpoint(session, ProjectTable, project_id)
 
@@ -99,8 +103,11 @@ async def add_user_to_project(project_id: int, user_project: UserProjectPost, se
 
 
 @router.delete("/{project_id}/users/{user_id}", status_code=204)
-async def remove_user_from_project(project_id: int, user_id: int, session=Depends(session_generator)) -> None:
+async def remove_user_from_project(request: Request, project_id: int, user_id: int, session=Depends(session_generator)) -> None:
     """Remove user from a project"""
+
+    project_user = await _get_project_user(session, project_id, user_id)
+    set_webhook_data(request, JoinedProjectViewSchema, project_user)
 
     result = await session.execute(
         delete(UserProject)
@@ -215,8 +222,11 @@ async def update_note_in_project(project_id: int, note_id: int, note: ProjectNot
 
 
 @router.delete("/{project_id}/notes/{note_id}", status_code=204)
-async def delete_note_from_project(project_id: int, note_id: int, session=Depends(session_generator)):
+async def delete_note_from_project(request: Request, project_id: int, note_id: int, session=Depends(session_generator)):
     """Delete a note from a project"""
+
+    note = await get_project_note(project_id, note_id, session)
+    set_webhook_data(request, NoteGetFull, note)
 
     await session.execute(
         delete(UserNote)

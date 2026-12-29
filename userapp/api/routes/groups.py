@@ -1,6 +1,6 @@
 # Signed off by Cannon Lock 2025-11-03
 
-from fastapi import APIRouter, Depends, Response, HTTPException
+from fastapi import APIRouter, Depends, Request, Response, HTTPException
 from typing import List
 
 from sqlalchemy import select, delete
@@ -10,7 +10,8 @@ from userapp.core.schemas.user_group import UserGroupPost, UserGroupPatch
 from userapp.db import session_generator
 from userapp.query_parser import get_filter_query_params
 from userapp.api.routes.security import check_is_admin
-from userapp.api.routes._util import _patch_user_group
+from userapp.api.routes._util import _get_group_user, _patch_user_group
+from userapp.api.webhooks import set_webhook_data
 from userapp.api.util import list_endpoint, get_one_endpoint, create_one_endpoint, update_one_endpoint, list_select_stmt, \
     delete_one_endpoint
 from userapp.core.schemas.general import Relationship, GroupUserView as GroupUserViewSchema, UserGroupView as UserGroupViewSchema
@@ -38,7 +39,9 @@ async def get_groups(response: Response, page: int = 0, page_size: int = 100, fi
 
 
 @router.delete("/{group_id}", status_code=204)
-async def delete_group(group_id: int, session=Depends(session_generator)) -> None:
+async def delete_group(request: Request, group_id: int, session=Depends(session_generator)) -> None:
+    group = await get_one_endpoint(session, GroupTable, group_id)
+    set_webhook_data(request, GroupGet, group)
     await delete_one_endpoint(session, GroupTable, group_id)
 
 @router.get("/{group_id}")
@@ -73,8 +76,11 @@ async def add_user_to_group(group_id: int, user: UserGroupPost, session=Depends(
 
 
 @router.delete("/{group_id}/users/{user_id}", status_code=204)
-async def remove_user_from_group(group_id: int, user_id: int, session=Depends(session_generator)) -> None:
+async def remove_user_from_group(request: Request, group_id: int, user_id: int, session=Depends(session_generator)) -> None:
     """Remove user from a group"""
+
+    group_user = await _get_group_user(session, group_id, user_id)
+    set_webhook_data(request, GroupUserViewSchema, group_user)
 
     result = await session.execute(
         delete(UserGroup).where(
