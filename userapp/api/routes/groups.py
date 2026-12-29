@@ -67,11 +67,17 @@ async def get_group_users(group_id: int, response: Response, page: int = 0, page
     return await list_select_stmt(session, select_stmt, GroupUserView, response, filter_query_params, page, page_size)
 
 @router.post("/{group_id}/users", status_code=201)
-async def add_user_to_group(group_id: int, user: UserGroupPost, session=Depends(session_generator)) -> dict:
+async def add_user_to_group(request: Request, group_id: int, user: UserGroupPost, session=Depends(session_generator)) -> dict:
     """Add user to a group"""
 
     user_group = UserGroup(group_id=group_id, **user.model_dump(exclude_unset=True))
     session.add(user_group)
+    await session.flush()
+
+    # The response is only a message, so record the new membership for webhooks
+    group_user = await _get_group_user(session, group_id, user.user_id)
+    set_webhook_data(request, GroupUserViewSchema, group_user)
+
     return {"message": "Users added to group successfully"}
 
 

@@ -87,7 +87,7 @@ async def get_project_users(project_id: int, response: Response, page: int = 0, 
 
 
 @router.post("/{project_id}/users", status_code=201)
-async def add_user_to_project(project_id: int, user_project: UserProjectPost, session=Depends(session_generator)) -> dict:
+async def add_user_to_project(request: Request, project_id: int, user_project: UserProjectPost, session=Depends(session_generator)) -> dict:
     """Add user to a project"""
 
     # Check if the user exists
@@ -98,6 +98,10 @@ async def add_user_to_project(project_id: int, user_project: UserProjectPost, se
     # Create the mapping
     project_user = UserProjectTableSchema(**{**user_project.model_dump(), 'project_id': project_id})
     await create_one_endpoint(session, UserProject, project_user)
+
+    # The response is only a message, so record the new membership for webhooks
+    new_project_user = await _get_project_user(session, project_id, user_project.user_id)
+    set_webhook_data(request, JoinedProjectViewSchema, new_project_user)
 
     return {"message": f"User {user_project.user_id} added to project {project_id}"}
 
