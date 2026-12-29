@@ -176,6 +176,14 @@ def route_method_lookup(routes, route, method):
 
     return False
 
+def route_path(routes, route) -> str:
+    """Full path of a matched route. A route's own path leaves out prefixes added by parent
+    routers, so look up its full path in the route tree."""
+    return next(
+        (rc.path for rc in iter_route_contexts(routes) if rc.original_route is route),
+        route.path,
+    )
+
 def format_escaped_template(template: str, **kwargs) -> str:
     escaped_kwargs = {
         key: escape(str(value), quote=False)
