@@ -115,16 +115,20 @@ async def list_endpoint(
     )
 
 
-async def get_one_endpoint(session, model: type[DeclarativeBase], model_id: Union[str, int], load_options=None):
-    """Generic get one endpoint generator"""
+async def get_one_select_stmt(session, select_stmt: Select, load_options=None, detail: str = "Item not found"):
+    """Generic get one for items that aren't looked up by id alone, such as a user in a group"""
 
-    select_stmt = select(model).where(model.id == model_id)
     if load_options:
         select_stmt = select_stmt.options(*load_options)
     result = await session.scalar(select_stmt)
     if result is None:
-        raise HTTPException(status_code=404, detail=f"Item not found")
+        raise HTTPException(status_code=404, detail=detail)
     return result
+
+async def get_one_endpoint(session, model: type[DeclarativeBase], model_id: Union[str, int], load_options=None):
+    """Generic get one endpoint generator"""
+
+    return await get_one_select_stmt(session, select(model).where(model.id == model_id), load_options)
 
 async def create_one_endpoint(session, model: type[DeclarativeBase], item: T, load_options=None):
     """Generic create one endpoint generator"""
