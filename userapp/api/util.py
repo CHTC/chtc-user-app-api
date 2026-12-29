@@ -56,7 +56,11 @@ async def list_select_stmt(
 ):
     """Generic list endpoint generator"""
 
-    query_parser = QueryParser(columns=model.__table__.c, query_params=filter_query_params)
+    query_parser = QueryParser(
+        columns=model.__table__.c,
+        query_params=filter_query_params,
+        aliases=model.__table__.info.get("filter_aliases"),
+    )
 
     paginated_select_stmt = select_stmt \
         .limit(page_size) \

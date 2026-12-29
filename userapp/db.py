@@ -14,6 +14,8 @@ from fastapi import Depends
 from dotenv import load_dotenv
 from starlette.requests import Request
 
+from userapp.core.services.audit import AuditedSession, bind_context, request_context
+
 load_dotenv()
 
 async def connect_engine(db_url: str) -> AsyncEngine:
@@ -36,10 +38,15 @@ async def dispose_engine(engine) -> None:
 
 
 def get_async_session(request: Request) -> async_sessionmaker[AsyncSession]:
-    return async_sessionmaker(request.app.state._state.get('engine', None), expire_on_commit=False)
+    # AuditedSession records every flushed row in the audit log
+    return async_sessionmaker(
+        request.app.state._state.get('engine', None), expire_on_commit=False, sync_session_class=AuditedSession,
+    )
 
 async def session_generator(request: Request, async_session_maker=Depends(get_async_session)) -> AsyncGenerator[AsyncSession, None]:
     async with async_session_maker() as session:
+        # The auth dependencies fill the same context in, whichever of them runs first
+        bind_context(session, request_context(request))
         async with session.begin():
             request.state.db_session = session
             yield session
