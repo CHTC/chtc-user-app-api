@@ -2,7 +2,7 @@ from typing import List, Optional
 
 from sqlalchemy import CheckConstraint, Column, Integer, String, Boolean, Text, TIMESTAMP, ForeignKey, UniqueConstraint, \
     func, VARCHAR, \
-    Table, Index, null
+    Table, Index, null, text
 from sqlalchemy.orm import Mapped, relationship
 from sqlalchemy import Enum as SQLEnum
 from sqlalchemy.dialects.postgresql import JSONB
@@ -268,6 +268,11 @@ class Access(Base):
 
 class BaseForm(Base):
     __tablename__ = 'forms'
+    __table_args__ = (
+        # A user can have one pending user form at a time
+        Index('uq_forms_one_pending_user_form', 'created_by', unique=True,
+              postgresql_where=text("status = 'PENDING' AND form_type = 'USER'")),
+    )
     id = Column(Integer, primary_key=True, index=True)
     form_type = Column(SQLEnum(FormTypeEnum, name="form_type_enum"), nullable=False, index=True)
     status = Column(SQLEnum(FormStatusEnum, name="form_status_enum"), nullable=False, server_default=FormStatusEnum.PENDING.value, index=True)
