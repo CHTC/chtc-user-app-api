@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from starlette.responses import Response
@@ -97,11 +98,17 @@ async def create_user_form(
         created_by=user_token.user_id,
         updated_by=user_token.user_id,
     )
-    created_base_form: BaseFormTable = await create_one_endpoint(
-        session,
-        BaseFormTable,
-        base_form_schema,
-    )
+    try:
+        created_base_form: BaseFormTable = await create_one_endpoint(
+            session,
+            BaseFormTable,
+            base_form_schema,
+        )
+    except IntegrityError as e:
+        # A simultaneous request can add a pending form after the check above
+        if "uq_forms_one_pending_user_form" in str(e.orig):
+            raise HTTPException(status_code=422, detail="User already has a pending form")
+        raise
 
     # Create the user form
     form_content = {

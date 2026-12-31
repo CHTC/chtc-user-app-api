@@ -1,10 +1,43 @@
+import asyncio
 import os
 from typing import Callable
 
 from httpx import Client
+from passlib.hash import bcrypt
+from sqlalchemy import text
 from starlette.testclient import TestClient
 
-from userapp.api.tests.conftest import BLACK_IP, VALID_CIDR_RANGE, WHITE_IP
+from userapp.api.routes import security
+from userapp.api.routes.security import hash_api_token
+from userapp.api.tests.conftest import BLACK_IP, VALID_CIDR_RANGE, WHITE_IP, _seed_db_url
+from userapp.db import connect_engine
+
+
+def run_sql(statement: str, **params):
+    """Run one statement against the test database, returning the first column of the first row, if any."""
+
+    async def _run():
+        engine = await connect_engine(_seed_db_url())
+        try:
+            async with engine.begin() as connection:
+                result = await connection.execute(text(statement), params)
+                return result.scalar() if result.returns_rows else None
+        finally:
+            await engine.dispose()
+
+    return asyncio.run(_run())
+
+
+def stored_hash(token: dict) -> str:
+    return run_sql("SELECT token FROM tokens WHERE id = :id", id=token["id"])
+
+
+def store_bcrypt_hash(token: dict) -> str:
+    """Replace a token's stored hash with a bcrypt hash of the same secret"""
+
+    hashed = bcrypt.using(rounds=4).hash(token["token"].split(".", 1)[1])
+    run_sql("UPDATE tokens SET token = :hash WHERE id = :id", hash=hashed, id=token["id"])
+    return hashed
 
 
 class TestTokens:
@@ -259,3 +292,47 @@ class TestTokens:
 
         for p in data:
             assert p['token_id'] == token['id']
+
+    def test_token_stored_as_sha256(self, token, token_client: Callable[[str], TestClient]):
+        """Test that a new token is stored as a SHA-256 hash and rejects a wrong secret"""
+
+        assert stored_hash(token) == hash_api_token(token["token"].split(".", 1)[1])
+
+        with token_client() as client:
+            r = client.get("/users", headers={"Authorization": f"Bearer {token['id']}.wrong"})
+            assert r.status_code == 403
+
+    def test_bcrypt_token_converted_on_use(self, token, token_client: Callable[[str], TestClient]):
+        """Test that a token stored as bcrypt works, and is stored as SHA-256 after its first use"""
+
+        store_bcrypt_hash(token)
+
+        with token_client() as client:
+            assert client.get("/users").status_code == 200
+            assert stored_hash(token) == hash_api_token(token["token"].split(".", 1)[1])
+            assert client.get("/users").status_code == 200
+
+    def test_bcrypt_token_not_converted_by_wrong_secret(self, token, token_client: Callable[[str], TestClient]):
+        """Test that a wrong secret is rejected and leaves a bcrypt hash in place"""
+
+        hashed = store_bcrypt_hash(token)
+
+        with token_client() as client:
+            r = client.get("/users", headers={"Authorization": f"Bearer {token['id']}.wrong"})
+            assert r.status_code == 403
+
+        assert stored_hash(token) == hashed
+
+    def test_expired_token_is_not_hashed(self, token, admin_client: TestClient, token_client: Callable[[str], TestClient], monkeypatch):
+        """Test that an expired token is rejected without checking its secret"""
+
+        store_bcrypt_hash(token)
+        assert admin_client.delete(f"/tokens/{token['id']}").status_code == 204
+
+        def fail(*args):
+            raise AssertionError("The secret of an expired token was checked")
+
+        monkeypatch.setattr(security, "verify_api_token", fail)
+
+        with token_client() as client:
+            assert client.get("/users").status_code == 403

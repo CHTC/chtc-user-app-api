@@ -5,12 +5,11 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select, delete
 from starlette.requests import Request
 from starlette.responses import Response
-from passlib.hash import bcrypt
 
 from userapp.core.schemas.token_permission import TokenPermissionGet, TokenPermissionPost
 from userapp.db import session_generator
 from userapp.query_parser import get_filter_query_params
-from userapp.api.routes.security import check_is_admin, get_user_from_cookie
+from userapp.api.routes.security import check_is_admin, get_user_from_cookie, hash_api_token
 from userapp.api.util import list_endpoint, delete_one_endpoint, get_one_endpoint, create_one_endpoint, \
     list_select_stmt, route_method_lookup
 from userapp.core.schemas.tokens import TokenGet, TokenGetFull, TokenPost, TokenTableSchema
@@ -47,7 +46,7 @@ async def get_token(token_id: int, session=Depends(session_generator)) -> TokenG
 async def create_token(token: TokenPost, session=Depends(session_generator), user_token=Depends(get_user_from_cookie)) -> TokenGetFull:
 
     generated_token = secrets.token_hex(32)
-    hashed_token = bcrypt.hash(generated_token)
+    hashed_token = hash_api_token(generated_token)
 
     db_token = TokenTableSchema(
         **token.model_dump(exclude_unset=True),

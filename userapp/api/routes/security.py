@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import uuid
 from datetime import datetime, timedelta, timezone
 import os
@@ -60,6 +62,28 @@ def verify_password(plain_password: str, password_hash: str) -> bool:
     except (UnknownHashError, ValueError, TypeError):
         # Any parsing/format issues should look like an invalid password
         return False
+
+
+def hash_api_token(secret: str) -> str:
+    """Hash the random secret of an API token for storage."""
+
+    return hashlib.sha256(secret.encode()).hexdigest()
+
+
+def verify_api_token(secret: str, token: Token) -> bool:
+    """Check an API token's secret against its stored hash.
+
+    A bcrypt hash that matches is replaced with a SHA-256 hash.
+    """
+
+    if not token.token.startswith("$2"):
+        return hmac.compare_digest(hash_api_token(secret), token.token)
+
+    if not verify_password(secret, token.token):
+        return False
+
+    token.token = hash_api_token(secret)
+    return True
 
 
 http_bearer = HTTPBearer(auto_error=False)
@@ -170,13 +194,11 @@ async def get_auth_from_api_token(request: Request, session=Depends(session_gene
     if token is None:
         return None
 
-    # Check the token matches
-    password_is_valid = verify_password(token_value, token.token)
-
-    if not password_is_valid:
+    # Expiry is checked first so that an expired token never costs a hash
+    if token.expires_at is not None and token.expires_at < datetime.now():
         return None
 
-    if token.expires_at is not None and token.expires_at < datetime.now():
+    if not verify_api_token(token_value, token):
         return None
 
     # Check the token has access to this route. The matched route's own path leaves out
@@ -507,17 +529,22 @@ async def oidc_callback(request: Request, response: Response, session=Depends(se
 
     response = RedirectResponse(url=redirect_target)
 
+    # Local development runs over plain HTTP, where browsers drop Secure cookies
+    secure_cookies = os.environ.get("PYTHON_ENV") == "production"
+
     session_id = str(uuid.uuid4())
     response.set_cookie(
         "login_token",
         f"Bearer {create_login_token(user_id=user.id, is_admin=user.is_admin, session_id=session_id)}",
         httponly=True,
+        secure=secure_cookies,
         samesite="strict"
     )
     response.set_cookie(
         "csrf_token",
         create_login_token(session_id=session_id, random_value=str(uuid.uuid4())),
         httponly=False,
+        secure=secure_cookies,
         samesite="strict"
     )
 

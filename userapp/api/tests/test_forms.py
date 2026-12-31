@@ -1,4 +1,5 @@
 import random
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Generator, Any
 from unittest.mock import AsyncMock
 
@@ -195,6 +196,31 @@ class TestUserFormPost:
 
         response = nonadmin_client.post("/forms/user-applications", json=user_form_data_f())
         assert response.status_code == 422, ("User cannot submit another form with a application pending")
+
+    def test_simultaneous_submissions_create_one_form(self, user: dict, nonadmin_client: Client, admin_client: Client):
+        """Submitting several forms at once should create one and reject the others."""
+
+        admin_client.patch(f"/users/{user['id']}", json={"active": False})
+
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            responses = list(pool.map(
+                lambda _: nonadmin_client.post("/forms/user-applications", json=user_form_data_f()), range(10)
+            ))
+
+        assert sorted(r.status_code for r in responses) == [201] + [422] * 9, [r.text for r in responses]
+
+    def test_user_can_submit_again_after_denial(self, user: dict, nonadmin_client: Client, admin_client: Client):
+        """A user whose form was denied should be able to submit another."""
+
+        admin_client.patch(f"/users/{user['id']}", json={"active": False})
+
+        first = nonadmin_client.post("/forms/user-applications", json=user_form_data_f())
+        assert first.status_code == 201, first.text
+        denied = admin_client.patch(f"/forms/user-applications/{first.json()['id']}", json={"status": "DENIED"})
+        assert denied.status_code == 200, denied.text
+
+        second = nonadmin_client.post("/forms/user-applications", json=user_form_data_f())
+        assert second.status_code == 201, second.text
 
 
 class TestFormGet:
