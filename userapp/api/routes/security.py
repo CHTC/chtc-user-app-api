@@ -507,17 +507,22 @@ async def oidc_callback(request: Request, response: Response, session=Depends(se
 
     response = RedirectResponse(url=redirect_target)
 
+    # Local development runs over plain HTTP, where browsers drop Secure cookies
+    secure_cookies = os.environ.get("PYTHON_ENV") == "production"
+
     session_id = str(uuid.uuid4())
     response.set_cookie(
         "login_token",
         f"Bearer {create_login_token(user_id=user.id, is_admin=user.is_admin, session_id=session_id)}",
         httponly=True,
+        secure=secure_cookies,
         samesite="strict"
     )
     response.set_cookie(
         "csrf_token",
         create_login_token(session_id=session_id, random_value=str(uuid.uuid4())),
         httponly=False,
+        secure=secure_cookies,
         samesite="strict"
     )
 
